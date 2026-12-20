@@ -1,0 +1,25 @@
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Node / Web
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Oyun / Test verileri
+mc_data/
+instances/
+config.json
+config.json.bak
+*.log
+*.part
+
+# Sistem / IDE
+.env
+.env.*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
