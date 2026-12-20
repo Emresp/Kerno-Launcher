@@ -1,27 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { JavaInstallModal } from "./components/JavaInstallModal";
 import { JavaStatusBadge } from "./components/JavaStatusBadge";
 import { LogViewer } from "./components/LogViewer";
-import { ProgressBar } from "./components/ProgressBar";
+import { JavaRuntimeProgressBar, ProgressBar } from "./components/ProgressBar";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { VersionSelect } from "./components/VersionSelect";
 import {
   checkJavaForVersion,
+  deleteManagedRuntime,
   fetchVersions,
+  installJavaRuntime,
   installVersion,
   launchGame,
   listInstalledVersions,
+  listManagedRuntimes,
   loadConfig,
   onDownloadProgress,
   onGameExit,
   onGameLog,
+  onJavaRuntimeProgress,
   openGameDir,
   saveConfig,
 } from "./services/tauri";
 import type {
   Config,
   GameLogEvent,
+  JavaRuntimeProgressEvent,
   JavaVersionStatus,
+  ManagedRuntimeInfo,
   ProgressEvent,
   TabId,
   VersionSummary,
@@ -61,6 +68,17 @@ export default function App() {
   const [javaError, setJavaError] = useState<string | null>(null);
   const javaReqIdRef = useRef<number>(0);
 
+  const [javaModalOpen, setJavaModalOpen] = useState<boolean>(false);
+  const [installingJava, setInstallingJava] = useState<boolean>(false);
+  const [javaProgress, setJavaProgress] =
+    useState<JavaRuntimeProgressEvent | null>(null);
+
+  const [managedRuntimes, setManagedRuntimes] = useState<ManagedRuntimeInfo[]>(
+    []
+  );
+  const [loadingRuntimes, setLoadingRuntimes] = useState<boolean>(false);
+  const [deletingRuntime, setDeletingRuntime] = useState<string | null>(null);
+
   const [saving, setSaving] = useState<boolean>(false);
   const [installing, setInstalling] = useState<boolean>(false);
   const [launching, setLaunching] = useState<boolean>(false);
@@ -79,6 +97,24 @@ export default function App() {
       return installed;
     } catch {
       return [];
+    }
+  }, []);
+
+  const refreshManagedRuntimes = useCallback(async () => {
+    setLoadingRuntimes(true);
+    try {
+      const list = await listManagedRuntimes();
+      setManagedRuntimes(list);
+    } catch (err) {
+      setNotice({
+        type: "error",
+        message:
+          typeof err === "string"
+            ? err
+            : "Yönetilen Java sürümleri listelenirken bir hata oluştu.",
+      });
+    } finally {
+      setLoadingRuntimes(false);
     }
   }, []);
 
@@ -163,6 +199,13 @@ export default function App() {
           })
         );
         unlisteners.push(
+          await onJavaRuntimeProgress((event) => {
+            if (active) {
+              setJavaProgress(event);
+            }
+          })
+        );
+        unlisteners.push(
           await onGameLog((event) => {
             if (active) {
               setLogs((prev) => {
@@ -236,10 +279,17 @@ export default function App() {
 
   const selectedVersion = config?.selected_version ?? null;
 
-  // Sürüm değiştiğinde (veya ilk sürüm seçildiğinde) yalnızca tekil sürüm için Java kontrolü yap
+  // Sürüm değiştiğinde yalnızca tekil sürüm için Java kontrolü yap
   useEffect(() => {
     void runJavaCheck(selectedVersion, false);
   }, [selectedVersion, runJavaCheck]);
+
+  // Yönetilen Java runtime listesi ve disk boyutu yalnızca Ayarlar sekmesi açıldığında hesaplanır
+  useEffect(() => {
+    if (activeTab === "settings" && config) {
+      void refreshManagedRuntimes();
+    }
+  }, [activeTab, config !== null, refreshManagedRuntimes]);
 
   const installedSet = useMemo(
     () => new Set(installedVersions),
@@ -253,7 +303,8 @@ export default function App() {
   const usernameError = config ? getUsernameError(config.username) : null;
   const usernameValid = config !== null && usernameError === null;
   const gameDirValid = config ? config.game_dir.trim().length > 0 : false;
-  const busy = saving || installing || launching || gameRunning;
+  const busy =
+    saving || installing || installingJava || launching || gameRunning;
 
   const persistConfigSilently = useCallback(async (next: Config) => {
     if (!USERNAME_REGEX.test(next.username) || !next.game_dir.trim()) {
@@ -271,6 +322,7 @@ export default function App() {
     const next: Config = { ...config, selected_version: versionId };
     setConfig(next);
     setProgress(null);
+    setJavaProgress(null);
     void persistConfigSilently(next);
   };
 
@@ -295,8 +347,11 @@ export default function App() {
     setNotice(null);
     try {
       await saveConfig(config);
-      await refreshInstalledVersions();
-      await runJavaCheck(config.selected_version, false);
+      await Promise.all([
+        refreshInstalledVersions(),
+        refreshManagedRuntimes(),
+        runJavaCheck(config.selected_version, false),
+      ]);
       setNotice({
         type: "success",
         message: "Ayarlar başarıyla config.json dosyasına kaydedildi.",
@@ -328,6 +383,74 @@ export default function App() {
     }
   };
 
+  const handleConfirmJavaInstall = async () => {
+    if (!javaStatus || busy) return;
+
+    const { required_component, required_major } = javaStatus;
+    setJavaModalOpen(false);
+    setInstallingJava(true);
+    setProgress(null);
+    setNotice(null);
+    setJavaProgress({
+      component: required_component,
+      stage: "manifest",
+      current_files: 0,
+      total_files: 0,
+      downloaded_bytes: 0,
+      total_bytes: 0,
+      percent: 0,
+      file_name: `${required_component} manifesti hazırlanıyor...`,
+    });
+
+    try {
+      const installed = await installJavaRuntime(required_component);
+      await runJavaCheck(selectedVersion, false);
+      setNotice({
+        type: "success",
+        message: `Java ${installed.major_version ?? required_major} (${installed.component}) resmi Mojang kaynaklarından kuruldu ve doğrulandı.`,
+      });
+    } catch (err) {
+      setJavaProgress(null);
+      setNotice({
+        type: "error",
+        message:
+          typeof err === "string"
+            ? err
+            : `Java ${required_major} kurulurken beklenmeyen bir hata oluştu.`,
+      });
+    } finally {
+      setInstallingJava(false);
+    }
+  };
+
+  const handleDeleteManagedRuntime = async (component: string) => {
+    if (busy || gameRunning || deletingRuntime) return;
+
+    setDeletingRuntime(component);
+    setNotice(null);
+    try {
+      await deleteManagedRuntime(component);
+      await Promise.all([
+        refreshManagedRuntimes(),
+        runJavaCheck(selectedVersion, false),
+      ]);
+      setNotice({
+        type: "info",
+        message: `Yönetilen Java sürümü (${component}) silindi.`,
+      });
+    } catch (err) {
+      setNotice({
+        type: "error",
+        message:
+          typeof err === "string"
+            ? err
+            : "Yönetilen Java sürümü silinirken bir hata oluştu.",
+      });
+    } finally {
+      setDeletingRuntime(null);
+    }
+  };
+
   const handleVerifyOrInstall = async () => {
     if (!config || !config.selected_version || busy) return;
 
@@ -347,6 +470,7 @@ export default function App() {
 
     const versionId = config.selected_version;
     setInstalling(true);
+    setJavaProgress(null);
     setNotice(null);
     setProgress({
       stage: "manifest",
@@ -394,9 +518,19 @@ export default function App() {
       return;
     }
 
+    // Java eksik veya uyumsuzsa sessizce indirme başlatma; net Türkçe uyarı ver.
+    if (javaStatus && !javaStatus.compatible) {
+      setNotice({
+        type: "error",
+        message: `Bu Minecraft sürümü için Java ${javaStatus.required_major} gerekiyor ancak uygun Java bulunamadı. Lütfen yukarıdaki 'Java ${javaStatus.required_major} Kur' butonunu kullanarak kurun.`,
+      });
+      return;
+    }
+
     const versionId = config.selected_version;
     const needsDownload = !installedSet.has(versionId);
     setLaunching(true);
+    setJavaProgress(null);
     setGameHasExited(false);
     setGameExitCode(null);
     setLogs([]);
@@ -429,6 +563,7 @@ export default function App() {
       });
     } catch (err) {
       setGameRunning(false);
+      setProgress(null);
       await refreshInstalledVersions();
       setNotice({
         type: "error",
@@ -477,7 +612,7 @@ export default function App() {
                   ? "Profilinizi ve Minecraft sürümünüzü seçip tek tıkla başlatın."
                   : activeTab === "console"
                     ? "Canlı JVM ve Minecraft çıktı akışı (en fazla 1.500 satır)."
-                    : "Bellek limiti ve izole oyun klasörü yapılandırması."}
+                    : "Bellek limiti, oyun klasörü ve yönetilen Java sürümleri."}
               </p>
             </div>
 
@@ -579,7 +714,9 @@ export default function App() {
                     loading={checkingJava}
                     error={javaError}
                     disabled={busy}
+                    installingJava={installingJava}
                     onRefresh={() => void runJavaCheck(selectedVersion, true)}
+                    onRequestInstall={() => setJavaModalOpen(true)}
                   />
 
                   <span className="text-[11px] text-zinc-500">
@@ -592,6 +729,11 @@ export default function App() {
 
               {/* İlerleme Çubuğu ve Akıllı Başlatma Alanı */}
               <div className="space-y-3">
+                <JavaRuntimeProgressBar
+                  progress={javaProgress}
+                  active={installingJava}
+                />
+
                 <ProgressBar
                   progress={progress}
                   active={installing || launching}
@@ -705,14 +847,31 @@ export default function App() {
               config={config}
               busy={busy}
               saving={saving}
+              gameRunning={gameRunning}
               usernameValid={usernameValid}
+              managedRuntimes={managedRuntimes}
+              loadingRuntimes={loadingRuntimes}
+              deletingRuntime={deletingRuntime}
               onChangeConfig={setConfig}
               onSave={handleSaveSettings}
               onOpenGameDir={handleOpenGameDir}
+              onDeleteRuntime={handleDeleteManagedRuntime}
             />
           )}
         </div>
       </main>
+
+      {/* Resmi Mojang Java Kurulum Onay Penceresi */}
+      {selectedVersion && javaStatus && (
+        <JavaInstallModal
+          open={javaModalOpen}
+          versionId={selectedVersion}
+          requiredMajor={javaStatus.required_major}
+          component={javaStatus.required_component}
+          onConfirm={() => void handleConfirmJavaInstall()}
+          onCancel={() => setJavaModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

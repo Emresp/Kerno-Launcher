@@ -1,4 +1,4 @@
-// Tauri IPC invoke ve event dinleyicileri (PLAN.md Bölüm 4 sözleşmesi + v0.2.0 eklemeleri).
+// Tauri IPC invoke ve event dinleyicileri (PLAN.md Bölüm 4 sözleşmesi + v0.2.0 / v0.3.0 eklemeleri).
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -6,7 +6,9 @@ import type {
   Config,
   GameExitEvent,
   GameLogEvent,
+  JavaRuntimeProgressEvent,
   JavaVersionStatus,
+  ManagedRuntimeInfo,
   ProgressEvent,
   VersionSummary,
 } from "../types";
@@ -41,6 +43,20 @@ export async function checkJavaForVersion(
   });
 }
 
+export async function installJavaRuntime(
+  component: string
+): Promise<ManagedRuntimeInfo> {
+  return invoke<ManagedRuntimeInfo>("install_java_runtime", { component });
+}
+
+export async function listManagedRuntimes(): Promise<ManagedRuntimeInfo[]> {
+  return invoke<ManagedRuntimeInfo[]>("list_managed_runtimes");
+}
+
+export async function deleteManagedRuntime(component: string): Promise<void> {
+  return invoke<void>("delete_managed_runtime", { component });
+}
+
 export async function openGameDir(): Promise<void> {
   return invoke<void>("open_game_dir");
 }
@@ -57,6 +73,14 @@ export async function onDownloadProgress(
   handler: (event: ProgressEvent) => void
 ): Promise<UnlistenFn> {
   return listen<ProgressEvent>("download-progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function onJavaRuntimeProgress(
+  handler: (event: JavaRuntimeProgressEvent) => void
+): Promise<UnlistenFn> {
+  return listen<JavaRuntimeProgressEvent>("java-runtime-progress", (event) => {
     handler(event.payload);
   });
 }

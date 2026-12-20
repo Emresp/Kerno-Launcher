@@ -6,14 +6,24 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 
 use crate::error::KernoError;
-use crate::infra::downloader::{build_http_client, validate_mojang_url, DownloadTask};
+use crate::infra::downloader::{
+    build_http_client, compute_sha1_bytes, validate_mojang_url, DownloadTask, SizedDownloadTask,
+};
 use crate::models::VersionSummary;
 
 /// PLAN.md Bölüm 2 kapsamında izin verilen resmi Mojang manifest adresi.
 const VERSION_MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
+/// Resmi Mojang Java Runtime ürün manifesti (Windows x64 dahil).
+pub const JAVA_RUNTIME_ALL_URL: &str = "https://piston-meta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
+
 /// Resmi Mojang asset indirme sunucusu.
 const RESOURCES_BASE_URL: &str = "https://resources.download.minecraft.net";
+
+/// `javaVersion` alanı olmayan eski Minecraft sürümleri için varsayılan Mojang runtime bileşeni.
+pub const DEFAULT_JAVA_COMPONENT: &str = "jre-legacy";
+/// `javaVersion` alanı olmayan eski Minecraft sürümleri için varsayılan Java ana sürümü.
+pub const DEFAULT_JAVA_MAJOR: u32 = 8;
 
 #[derive(Debug, Deserialize)]
 struct MojangVersionManifest {
@@ -57,19 +67,62 @@ fn default_main_class() -> String {
     "net.minecraft.client.main.Main".to_string()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredJavaSpec {
+    pub component: String,
+    pub major_version: u32,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct JavaVersionRef {
+    #[serde(default)]
+    pub component: Option<String>,
     #[serde(rename = "majorVersion")]
     pub major_version: u32,
+}
+
+fn fallback_component_for_major(major: u32) -> &'static str {
+    match major {
+        0..=8 => DEFAULT_JAVA_COMPONENT,
+        9..=16 => "java-runtime-alpha",
+        17..=20 => "java-runtime-gamma",
+        21..=24 => "java-runtime-delta",
+        _ => "java-runtime-epsilon",
+    }
+}
+
+fn resolve_java_spec_from_ref(java_ref: Option<&JavaVersionRef>) -> RequiredJavaSpec {
+    match java_ref {
+        Some(j) => {
+            let component = j
+                .component
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| fallback_component_for_major(j.major_version).to_string());
+            RequiredJavaSpec {
+                component,
+                major_version: j.major_version,
+            }
+        }
+        None => RequiredJavaSpec {
+            component: DEFAULT_JAVA_COMPONENT.to_string(),
+            major_version: DEFAULT_JAVA_MAJOR,
+        },
+    }
 }
 
 impl VersionDetails {
     /// Sürüm JSON'undaki `javaVersion.majorVersion` değerini döner (eski sürümlerde varsayılan 8).
     pub fn required_java_major(&self) -> u32 {
-        self.java_version
-            .as_ref()
-            .map(|j| j.major_version)
-            .unwrap_or(8)
+        self.required_java_spec().major_version
+    }
+
+    /// Sürüm JSON'undaki `javaVersion.component` ve `majorVersion` bilgisini döner
+    /// (eski sürümlerde varsayılan: `jre-legacy` / `8`).
+    pub fn required_java_spec(&self) -> RequiredJavaSpec {
+        resolve_java_spec_from_ref(self.java_version.as_ref())
     }
 }
 
@@ -217,22 +270,25 @@ pub fn parse_version_details(raw_json: &str) -> Result<VersionDetails, KernoErro
         .map_err(|err| KernoError::ManifestParse(err.to_string()))
 }
 
+/// Sürüm JSON içeriğinden `javaVersion.component` ve `javaVersion.majorVersion` alanlarını hafifçe ayrıştırır.
+/// Eski sürümlerde `javaVersion` alanı yoksa varsayılan olarak `jre-legacy` ve `8` döner.
+pub fn parse_required_java_spec(raw_json: &str) -> Result<RequiredJavaSpec, KernoError> {
+    let parsed = serde_json::from_str::<MinimalVersionJavaMeta>(raw_json)
+        .map_err(|err| KernoError::ManifestParse(err.to_string()))?;
+    Ok(resolve_java_spec_from_ref(parsed.java_version.as_ref()))
+}
+
 /// Sürüm JSON içeriğinden yalnızca `javaVersion.majorVersion` alanını hafifçe ayrıştırır.
 /// Eski sürümlerde `javaVersion` alanı yoksa varsayılan olarak 8 döner.
 pub fn parse_required_java_major(raw_json: &str) -> Result<u32, KernoError> {
-    let parsed = serde_json::from_str::<MinimalVersionJavaMeta>(raw_json)
-        .map_err(|err| KernoError::ManifestParse(err.to_string()))?;
-    Ok(parsed
-        .java_version
-        .map(|j| j.major_version)
-        .unwrap_or(8))
+    Ok(parse_required_java_spec(raw_json)?.major_version)
 }
 
-/// Yalnızca tek bir sürümün resmi Mojang JSON adresinden gereken Java ana sürümünü çeker.
-pub async fn fetch_required_java_major_from_url(
+/// Yalnızca tek bir sürümün resmi Mojang JSON adresinden gereken Java bileşen ve ana sürümünü çeker.
+pub async fn fetch_required_java_spec_from_url(
     client: &reqwest::Client,
     version_url: &str,
-) -> Result<u32, KernoError> {
+) -> Result<RequiredJavaSpec, KernoError> {
     validate_mojang_url(version_url)?;
 
     let response = client.get(version_url).send().await.map_err(|err| {
@@ -252,7 +308,219 @@ pub async fn fetch_required_java_major_from_url(
         .await
         .map_err(|err| KernoError::ManifestParse(err.to_string()))?;
 
-    parse_required_java_major(&raw)
+    parse_required_java_spec(&raw)
+}
+
+/// Java bileşen adını (`java-runtime-delta`, `jre-legacy` vb.) yol kaçışına karşı doğrular.
+pub fn validate_runtime_component(component: &str) -> Result<&str, KernoError> {
+    let trimmed = component.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return Err(KernoError::InvalidRuntimeComponent(component.to_string()));
+    }
+    Ok(trimmed)
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangRuntimeComponentEntry {
+    manifest: MojangRuntimeManifestLink,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MojangRuntimeManifestLink {
+    pub sha1: String,
+    #[serde(default)]
+    pub size: u64,
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangRuntimeFilesManifest {
+    files: HashMap<String, MojangRuntimeFileEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangRuntimeFileEntry {
+    #[serde(rename = "type")]
+    entry_type: String,
+    #[serde(default)]
+    downloads: Option<MojangRuntimeFileDownloads>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangRuntimeFileDownloads {
+    #[serde(default)]
+    raw: Option<MojangRuntimeRawDownload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MojangRuntimeRawDownload {
+    sha1: String,
+    #[serde(default)]
+    size: u64,
+    url: String,
+}
+
+#[derive(Debug)]
+pub struct RuntimeDownloadPlan {
+    pub directories: Vec<PathBuf>,
+    pub files: Vec<SizedDownloadTask>,
+    pub total_bytes: u64,
+}
+
+/// Mojang `all.json` ürün manifestinden belirtilen platform (`windows-x64`) ve bileşenin manifest bağlantısını çıkarır.
+pub fn parse_runtime_all_manifest(
+    raw_json: &str,
+    platform: &str,
+    component: &str,
+) -> Result<MojangRuntimeManifestLink, KernoError> {
+    let valid_component = validate_runtime_component(component)?;
+    let platforms: HashMap<String, HashMap<String, Vec<MojangRuntimeComponentEntry>>> =
+        serde_json::from_str(raw_json)
+            .map_err(|err| KernoError::ManifestParse(err.to_string()))?;
+
+    let entry = platforms
+        .get(platform)
+        .and_then(|components| components.get(valid_component))
+        .and_then(|entries| entries.first())
+        .ok_or_else(|| KernoError::RuntimeComponentNotFound(valid_component.to_string()))?;
+
+    validate_mojang_url(&entry.manifest.url)?;
+    Ok(entry.manifest.clone())
+}
+
+/// Mojang Java runtime bileşen manifestindeki `files` haritasını doğrular ve indirme planı oluşturur.
+/// Yalnızca `"directory"` ve `"file"` türleri işlenir; `"link"` ve beklenmeyen türler güvenle yoksayılır.
+/// Tüm göreli yollar mutlak yol, sürücü harfi ve `..` kaçışına karşı engellenir.
+pub fn build_runtime_download_plan(
+    runtime_dir: &Path,
+    raw_manifest_json: &str,
+) -> Result<RuntimeDownloadPlan, KernoError> {
+    let manifest: MojangRuntimeFilesManifest = serde_json::from_str(raw_manifest_json)
+        .map_err(|err| KernoError::ManifestParse(err.to_string()))?;
+
+    let mut sorted_entries: Vec<(&String, &MojangRuntimeFileEntry)> =
+        manifest.files.iter().collect();
+    sorted_entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut directories = Vec::new();
+    let mut files = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for (rel_path, entry) in sorted_entries {
+        match entry.entry_type.as_str() {
+            "directory" => {
+                let dir_path = safe_join_relative(runtime_dir, rel_path)?;
+                directories.push(dir_path);
+            }
+            "file" => {
+                let dest_path = safe_join_relative(runtime_dir, rel_path)?;
+                let raw = entry
+                    .downloads
+                    .as_ref()
+                    .and_then(|d| d.raw.as_ref())
+                    .ok_or_else(|| {
+                        KernoError::ManifestParse(format!(
+                            "Java runtime manifestinde '{rel_path}' dosyası için downloads.raw eksik."
+                        ))
+                    })?;
+
+                validate_mojang_url(&raw.url)?;
+                if raw.sha1.trim().is_empty() {
+                    return Err(KernoError::ManifestParse(format!(
+                        "Java runtime manifestinde '{rel_path}' dosyası için SHA-1 eksik."
+                    )));
+                }
+
+                total_bytes = total_bytes.saturating_add(raw.size);
+                files.push(SizedDownloadTask {
+                    task: DownloadTask {
+                        url: raw.url.clone(),
+                        dest_path,
+                        expected_sha1: Some(raw.sha1.clone()),
+                        stage: "java-runtime".to_string(),
+                        display_name: rel_path.clone(),
+                    },
+                    size_bytes: raw.size,
+                });
+            }
+            // "link" veya beklenmeyen türler güvenlik gereği kesinlikle oluşturulmaz, güvenle yoksayılır.
+            _ => {}
+        }
+    }
+
+    Ok(RuntimeDownloadPlan {
+        directories,
+        files,
+        total_bytes,
+    })
+}
+
+/// Resmi Mojang `all.json` üzerinden `windows-x64` altındaki seçili bileşenin manifest JSON'unu
+/// alan adı beyaz listesi ve SHA-1 doğrulamasıyla çeker.
+pub async fn fetch_java_runtime_manifest_json(
+    client: &reqwest::Client,
+    component: &str,
+) -> Result<String, KernoError> {
+    let valid_component = validate_runtime_component(component)?;
+    validate_mojang_url(JAVA_RUNTIME_ALL_URL)?;
+
+    let all_resp = client.get(JAVA_RUNTIME_ALL_URL).send().await.map_err(|err| {
+        if err.is_timeout() {
+            KernoError::NetworkTimeout
+        } else {
+            KernoError::NetworkUnavailable
+        }
+    })?;
+    if !all_resp.status().is_success() {
+        return Err(KernoError::HttpStatus(all_resp.status().as_u16()));
+    }
+
+    let all_raw = all_resp
+        .text()
+        .await
+        .map_err(|err| KernoError::ManifestParse(err.to_string()))?;
+    let manifest_link = parse_runtime_all_manifest(&all_raw, "windows-x64", valid_component)?;
+
+    validate_mojang_url(&manifest_link.url)?;
+    let manifest_resp = client
+        .get(&manifest_link.url)
+        .send()
+        .await
+        .map_err(|err| {
+            if err.is_timeout() {
+                KernoError::NetworkTimeout
+            } else {
+                KernoError::NetworkUnavailable
+            }
+        })?;
+    if !manifest_resp.status().is_success() {
+        return Err(KernoError::HttpStatus(manifest_resp.status().as_u16()));
+    }
+
+    let manifest_bytes = manifest_resp
+        .bytes()
+        .await
+        .map_err(|err| KernoError::ManifestParse(err.to_string()))?;
+
+    if !manifest_link.sha1.trim().is_empty() {
+        let actual_sha1 = compute_sha1_bytes(&manifest_bytes);
+        if !actual_sha1.eq_ignore_ascii_case(manifest_link.sha1.trim()) {
+            return Err(KernoError::Sha1Mismatch {
+                file_name: format!("{valid_component}/manifest.json"),
+                expected: manifest_link.sha1.to_lowercase(),
+                actual: actual_sha1,
+            });
+        }
+    }
+
+    String::from_utf8(manifest_bytes.to_vec())
+        .map_err(|err| KernoError::ManifestParse(err.to_string()))
 }
 
 pub fn parse_asset_index(raw_json: &str) -> Result<AssetIndexFile, KernoError> {
@@ -260,22 +528,34 @@ pub fn parse_asset_index(raw_json: &str) -> Result<AssetIndexFile, KernoError> {
         .map_err(|err| KernoError::ManifestParse(err.to_string()))
 }
 
-/// Manifestten gelen göreli yolu yol kaçışı (`..`, kök yol vb.) korumasıyla `base` altına birleştirir.
+/// Manifestten gelen göreli yolu yol kaçışı (`..`, mutlak yol, sürücü harfi vb.) korumasıyla `base` altına birleştirir.
 pub fn safe_join_relative(base: &Path, relative: &str) -> Result<PathBuf, KernoError> {
     let normalized = relative.replace('\\', "/");
-    if normalized.is_empty() {
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.contains(':')
+        || normalized.contains('\0')
+    {
         return Err(KernoError::InvalidManifestPath(relative.to_string()));
     }
 
     let mut result = base.to_path_buf();
+    let mut pushed_any = false;
     for component in Path::new(&normalized).components() {
         match component {
-            Component::Normal(part) => result.push(part),
+            Component::Normal(part) => {
+                result.push(part);
+                pushed_any = true;
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(KernoError::InvalidManifestPath(relative.to_string()));
             }
         }
+    }
+
+    if !pushed_any {
+        return Err(KernoError::InvalidManifestPath(relative.to_string()));
     }
 
     Ok(result)
@@ -754,17 +1034,155 @@ mod tests {
         let base = Path::new("C:/Kerno/mc_data");
         assert!(safe_join_relative(base, "org/lwjgl/test.jar").is_ok());
         assert!(safe_join_relative(base, "../disari.jar").is_err());
+        assert!(safe_join_relative(base, "bin/../../disari.jar").is_err());
         assert!(safe_join_relative(base, "/etc/passwd").is_err());
+        assert!(safe_join_relative(base, r"\Windows\System32\cmd.exe").is_err());
+        assert!(safe_join_relative(base, r"C:\Windows\System32\cmd.exe").is_err());
+        assert!(safe_join_relative(base, "C:relative.dll").is_err());
     }
 
     #[test]
-    fn parses_required_java_major_with_legacy_default() {
-        let modern = r#"{ "id": "1.21.4", "javaVersion": { "component": "java-runtime-delta", "majorVersion": 21 } }"#;
-        assert_eq!(parse_required_java_major(modern).expect("modern"), 21);
+    fn parses_required_java_spec_with_component_and_legacy_fallback() {
+        let modern = r#"{ "id": "26.4.1", "javaVersion": { "component": "java-runtime-epsilon", "majorVersion": 25 } }"#;
+        let modern_spec = parse_required_java_spec(modern).expect("modern");
+        assert_eq!(modern_spec.component, "java-runtime-epsilon");
+        assert_eq!(modern_spec.major_version, 25);
+
+        let delta = r#"{ "id": "1.21.4", "javaVersion": { "component": "java-runtime-delta", "majorVersion": 21 } }"#;
+        assert_eq!(parse_required_java_major(delta).expect("delta"), 21);
 
         let legacy = r#"{ "id": "1.8.9" }"#;
-        assert_eq!(parse_required_java_major(legacy).expect("legacy"), 8);
+        let legacy_spec = parse_required_java_spec(legacy).expect("legacy");
+        assert_eq!(legacy_spec.component, "jre-legacy");
+        assert_eq!(legacy_spec.major_version, 8);
 
-        assert!(parse_required_java_major("{ bozuk json").is_err());
+        assert!(parse_required_java_spec("{ bozuk json").is_err());
+    }
+
+    #[test]
+    fn parses_runtime_all_and_files_manifest_safely() {
+        let all_json = r#"{
+            "windows-x64": {
+                "java-runtime-epsilon": [
+                    {
+                        "manifest": {
+                            "sha1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "size": 1234,
+                            "url": "https://piston-meta.mojang.com/v1/packages/aaaa/manifest.json"
+                        }
+                    }
+                ],
+                "empty-comp": []
+            }
+        }"#;
+
+        let link = parse_runtime_all_manifest(all_json, "windows-x64", "java-runtime-epsilon")
+            .expect("find epsilon");
+        assert_eq!(
+            link.url,
+            "https://piston-meta.mojang.com/v1/packages/aaaa/manifest.json"
+        );
+
+        assert!(matches!(
+            parse_runtime_all_manifest(all_json, "windows-x64", "empty-comp"),
+            Err(KernoError::RuntimeComponentNotFound(_))
+        ));
+        assert!(matches!(
+            parse_runtime_all_manifest(all_json, "windows-x64", "../evil"),
+            Err(KernoError::InvalidRuntimeComponent(_))
+        ));
+
+        let files_manifest = r#"{
+            "files": {
+                "bin": { "type": "directory" },
+                "bin/java.exe": {
+                    "type": "file",
+                    "executable": true,
+                    "downloads": {
+                        "raw": {
+                            "sha1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "size": 45000,
+                            "url": "https://piston-data.mojang.com/v1/objects/bbbb/java.exe"
+                        }
+                    }
+                },
+                "lib/symlink_entry": {
+                    "type": "link",
+                    "target": "../something"
+                },
+                "weird/unknown_type": {
+                    "type": "socket"
+                }
+            }
+        }"#;
+
+        let base = Path::new("C:/Kerno/mc_data/runtimes/java-runtime-epsilon");
+        let plan = build_runtime_download_plan(base, files_manifest).expect("build plan");
+        assert_eq!(plan.directories.len(), 1);
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.total_bytes, 45000);
+        assert_eq!(plan.files[0].task.display_name, "bin/java.exe");
+    }
+
+    #[test]
+    fn runtime_manifest_rejects_traversal_drive_letter_and_disallowed_host() {
+        let base = Path::new("C:/Kerno/mc_data/runtimes/java-runtime-epsilon");
+
+        let traversal = r#"{
+            "files": {
+                "../escape.exe": {
+                    "type": "file",
+                    "downloads": {
+                        "raw": {
+                            "sha1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "size": 100,
+                            "url": "https://piston-data.mojang.com/v1/objects/bbbb/escape.exe"
+                        }
+                    }
+                }
+            }
+        }"#;
+        assert!(matches!(
+            build_runtime_download_plan(base, traversal),
+            Err(KernoError::InvalidManifestPath(_))
+        ));
+
+        let drive_letter = r#"{
+            "files": {
+                "C:\\Windows\\evil.dll": {
+                    "type": "file",
+                    "downloads": {
+                        "raw": {
+                            "sha1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "size": 100,
+                            "url": "https://piston-data.mojang.com/v1/objects/bbbb/evil.dll"
+                        }
+                    }
+                }
+            }
+        }"#;
+        assert!(matches!(
+            build_runtime_download_plan(base, drive_letter),
+            Err(KernoError::InvalidManifestPath(_))
+        ));
+
+        let bad_host = r#"{
+            "files": {
+                "bin/java.exe": {
+                    "type": "file",
+                    "downloads": {
+                        "raw": {
+                            "sha1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "size": 100,
+                            "url": "https://evil.example.com/java.exe"
+                        }
+                    }
+                }
+            }
+        }"#;
+        assert!(matches!(
+            build_runtime_download_plan(base, bad_host),
+            Err(KernoError::DisallowedHost(_))
+        ));
     }
 }

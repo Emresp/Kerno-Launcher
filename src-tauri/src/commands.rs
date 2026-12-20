@@ -1,11 +1,11 @@
-//! Frontend'e açılan Tauri IPC komutları (PLAN.md Bölüm 4 sözleşmesi + v0.2.0 eklemeleri).
+//! Frontend'e açılan Tauri IPC komutları (PLAN.md Bölüm 4 sözleşmesi + v0.2.0 / v0.3.0 eklemeleri).
 
 use tauri::{AppHandle, Emitter, State};
 
 use crate::core::launcher::LauncherCacheState;
 use crate::core::{config, launcher};
 use crate::infra::{java, mojang};
-use crate::models::{Config, JavaVersionStatus, VersionSummary};
+use crate::models::{Config, JavaVersionStatus, ManagedRuntimeInfo, VersionSummary};
 
 #[tauri::command]
 pub fn load_config() -> Config {
@@ -13,8 +13,10 @@ pub fn load_config() -> Config {
 }
 
 #[tauri::command]
-pub fn save_config(config: Config) -> Result<(), String> {
-    config::save_config(&config).map_err(String::from)
+pub fn save_config(state: State<'_, LauncherCacheState>, config: Config) -> Result<(), String> {
+    config::save_config(&config).map_err(String::from)?;
+    state.invalidate_managed_java_cache();
+    Ok(())
 }
 
 #[tauri::command]
@@ -52,6 +54,36 @@ pub async fn check_java_for_version(
 }
 
 #[tauri::command]
+pub async fn install_java_runtime(
+    app: AppHandle,
+    state: State<'_, LauncherCacheState>,
+    component: String,
+) -> Result<ManagedRuntimeInfo, String> {
+    launcher::install_java_runtime(&state, &component, move |progress| {
+        let _ = app.emit("java-runtime-progress", &progress);
+    })
+    .await
+    .map_err(String::from)
+}
+
+#[tauri::command]
+pub async fn list_managed_runtimes() -> Result<Vec<ManagedRuntimeInfo>, String> {
+    launcher::list_managed_runtimes()
+        .await
+        .map_err(String::from)
+}
+
+#[tauri::command]
+pub async fn delete_managed_runtime(
+    state: State<'_, LauncherCacheState>,
+    component: String,
+) -> Result<(), String> {
+    launcher::delete_managed_runtime(&state, &component)
+        .await
+        .map_err(String::from)
+}
+
+#[tauri::command]
 pub fn open_game_dir() -> Result<(), String> {
     launcher::open_game_dir().map_err(String::from)
 }
@@ -66,12 +98,17 @@ pub async fn install_version(app: AppHandle, version_id: String) -> Result<(), S
 }
 
 #[tauri::command]
-pub async fn launch_game(app: AppHandle, version_id: String) -> Result<(), String> {
+pub async fn launch_game(
+    app: AppHandle,
+    state: State<'_, LauncherCacheState>,
+    version_id: String,
+) -> Result<(), String> {
     let progress_app = app.clone();
     let log_app = app.clone();
     let exit_app = app;
 
     launcher::launch_game(
+        &state,
         &version_id,
         move |progress| {
             let _ = progress_app.emit("download-progress", &progress);

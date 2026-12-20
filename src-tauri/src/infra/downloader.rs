@@ -2,9 +2,9 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha1::{Digest, Sha1};
 use tokio::fs;
@@ -28,6 +28,7 @@ const INITIAL_BACKOFF_MS: u64 = 500;
 pub const ALLOWED_MOJANG_HOSTS: &[&str] = &[
     "piston-meta.mojang.com",
     "launchermeta.mojang.com",
+    "launcher.mojang.com",
     "piston-data.mojang.com",
     "libraries.minecraft.net",
     "resources.download.minecraft.net",
@@ -40,6 +41,21 @@ pub struct DownloadTask {
     pub expected_sha1: Option<String>,
     pub stage: String,
     pub display_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SizedDownloadTask {
+    pub task: DownloadTask,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchByteProgress {
+    pub current_files: usize,
+    pub total_files: usize,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub file_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +163,15 @@ async fn download_file_inner(
     task: &DownloadTask,
     initial_backoff_ms: u64,
 ) -> Result<DownloadOutcome, KernoError> {
+    download_file_inner_with_chunk_cb(client, task, initial_backoff_ms, None).await
+}
+
+async fn download_file_inner_with_chunk_cb(
+    client: &reqwest::Client,
+    task: &DownloadTask,
+    initial_backoff_ms: u64,
+    on_chunk: Option<&(dyn Fn(i64) + Send + Sync)>,
+) -> Result<DownloadOutcome, KernoError> {
     let part_path = part_path_for(&task.dest_path);
 
     // 1. Mevcut dosya bütünlük kontrolü: geçerliyse tekrar indirme (atla), bozuksa sil.
@@ -180,7 +205,7 @@ async fn download_file_inner(
     // 4. Üstel bekleme ile en fazla MAX_RETRY_ATTEMPTS kez dene.
     let mut last_error = String::new();
     for attempt in 1..=MAX_RETRY_ATTEMPTS {
-        match attempt_download_to_part(client, task, &part_path).await {
+        match attempt_download_to_part(client, task, &part_path, on_chunk).await {
             Ok(()) => {
                 // Atomik olarak asıl hedefine taşı (Windows'ta hedef varsa önce sil).
                 if fs::try_exists(&task.dest_path).await.unwrap_or(false) {
@@ -219,6 +244,7 @@ async fn attempt_download_to_part(
     client: &reqwest::Client,
     task: &DownloadTask,
     part_path: &Path,
+    on_chunk: Option<&(dyn Fn(i64) + Send + Sync)>,
 ) -> Result<(), KernoError> {
     let mut response = client.get(&task.url).send().await.map_err(|err| {
         if err.is_timeout() {
@@ -236,37 +262,57 @@ async fn attempt_download_to_part(
         .await
         .map_err(|e| KernoError::Io(format!("{}: {e}", part_path.display())))?;
     let mut hasher = Sha1::new();
+    let mut attempt_bytes: u64 = 0;
 
-    while let Some(chunk) = response.chunk().await.map_err(|err| {
-        if err.is_timeout() {
-            KernoError::NetworkTimeout
-        } else {
-            KernoError::NetworkUnavailable
+    let stream_result: Result<(), KernoError> = async {
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            if err.is_timeout() {
+                KernoError::NetworkTimeout
+            } else {
+                KernoError::NetworkUnavailable
+            }
+        })? {
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| KernoError::Io(format!("{}: {e}", part_path.display())))?;
+            hasher.update(&chunk);
+            let len = chunk.len() as u64;
+            attempt_bytes = attempt_bytes.saturating_add(len);
+            if let Some(cb) = on_chunk {
+                cb(len as i64);
+            }
         }
-    })? {
-        file.write_all(&chunk)
+
+        file.flush()
             .await
             .map_err(|e| KernoError::Io(format!("{}: {e}", part_path.display())))?;
-        hasher.update(&chunk);
-    }
+        file.sync_all()
+            .await
+            .map_err(|e| KernoError::Io(format!("{}: {e}", part_path.display())))?;
+        drop(file);
 
-    file.flush()
-        .await
-        .map_err(|e| KernoError::Io(format!("{}: {e}", part_path.display())))?;
-    file.sync_all()
-        .await
-        .map_err(|e| KernoError::Io(format!("{}: {e}", part_path.display())))?;
-    drop(file);
-
-    if let Some(expected) = &task.expected_sha1 {
-        let actual = format_sha1_hex(&hasher.finalize());
-        if !actual.eq_ignore_ascii_case(expected.trim()) {
-            return Err(KernoError::Sha1Mismatch {
-                file_name: task.display_name.clone(),
-                expected: expected.to_lowercase(),
-                actual,
-            });
+        if let Some(expected) = &task.expected_sha1 {
+            let actual = format_sha1_hex(&hasher.finalize());
+            if !actual.eq_ignore_ascii_case(expected.trim()) {
+                return Err(KernoError::Sha1Mismatch {
+                    file_name: task.display_name.clone(),
+                    expected: expected.to_lowercase(),
+                    actual,
+                });
+            }
         }
+
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = stream_result {
+        if attempt_bytes > 0 {
+            if let Some(cb) = on_chunk {
+                cb(-(attempt_bytes as i64));
+            }
+        }
+        return Err(err);
     }
 
     Ok(())
@@ -318,6 +364,148 @@ where
                 current: done,
                 total,
                 file_name: task.display_name,
+            });
+
+            Ok(())
+        });
+    }
+
+    let mut first_error: Option<KernoError> = None;
+    while let Some(result) = join_set.join_next().await {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                    join_set.abort_all();
+                }
+            }
+            Err(join_err) => {
+                if !join_err.is_cancelled() && first_error.is_none() {
+                    first_error = Some(KernoError::Io(format!(
+                        "İndirme görevi beklenmedik şekilde sonlandı: {join_err}"
+                    )));
+                    join_set.abort_all();
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+/// Boyut bilgili dosya listesini Semaphore sınırlı paralel görevlerle indirir;
+/// hem dosya sayısını hem de akan bayt (MB) ilerlemesini bildirir.
+pub async fn download_batch_with_bytes<F>(
+    client: reqwest::Client,
+    tasks: Vec<SizedDownloadTask>,
+    max_concurrency: usize,
+    on_progress: F,
+) -> Result<(), KernoError>
+where
+    F: Fn(BatchByteProgress) + Send + Sync + 'static,
+{
+    let total_files = tasks.len();
+    if total_files == 0 {
+        return Ok(());
+    }
+
+    let mut total_bytes: u64 = 0;
+    for sized in &tasks {
+        validate_mojang_url(&sized.task.url)?;
+        total_bytes = total_bytes.saturating_add(sized.size_bytes);
+    }
+
+    let concurrency = max_concurrency.clamp(1, 16);
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    let completed_files = Arc::new(AtomicUsize::new(0));
+    let downloaded_bytes = Arc::new(AtomicU64::new(0));
+    let started_at = Instant::now();
+    let last_emit_ms = Arc::new(AtomicU64::new(0));
+    let callback = Arc::new(on_progress);
+    let mut join_set: JoinSet<Result<(), KernoError>> = JoinSet::new();
+
+    for sized in tasks {
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| KernoError::Io("İndirme semaforu kapandı.".to_string()))?;
+        let client_clone = client.clone();
+        let completed_files_clone = completed_files.clone();
+        let downloaded_bytes_clone = downloaded_bytes.clone();
+        let last_emit_ms_clone = last_emit_ms.clone();
+        let callback_clone = callback.clone();
+
+        join_set.spawn(async move {
+            let _permit = permit;
+            let file_name_for_chunks = sized.task.display_name.clone();
+
+            let chunk_cb = |delta: i64| {
+                let current_bytes = if delta >= 0 {
+                    downloaded_bytes_clone
+                        .fetch_add(delta as u64, Ordering::Relaxed)
+                        .saturating_add(delta as u64)
+                } else {
+                    let sub = delta.unsigned_abs();
+                    let mut cur = downloaded_bytes_clone.load(Ordering::Relaxed);
+                    while downloaded_bytes_clone
+                        .compare_exchange_weak(
+                            cur,
+                            cur.saturating_sub(sub),
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        )
+                        .is_err()
+                    {
+                        cur = downloaded_bytes_clone.load(Ordering::Relaxed);
+                    }
+                    downloaded_bytes_clone.load(Ordering::Relaxed)
+                };
+
+                let now_ms = started_at.elapsed().as_millis() as u64;
+                let prev_ms = last_emit_ms_clone.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev_ms) >= 120
+                    && last_emit_ms_clone
+                        .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    callback_clone(BatchByteProgress {
+                        current_files: completed_files_clone.load(Ordering::Relaxed),
+                        total_files,
+                        downloaded_bytes: current_bytes.min(total_bytes),
+                        total_bytes,
+                        file_name: file_name_for_chunks.clone(),
+                    });
+                }
+            };
+
+            let outcome = download_file_inner_with_chunk_cb(
+                &client_clone,
+                &sized.task,
+                INITIAL_BACKOFF_MS,
+                Some(&chunk_cb),
+            )
+            .await?;
+
+            if outcome == DownloadOutcome::Skipped && sized.size_bytes > 0 {
+                downloaded_bytes_clone.fetch_add(sized.size_bytes, Ordering::Relaxed);
+            }
+
+            let done_files = completed_files_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            let cur_bytes = downloaded_bytes_clone
+                .load(Ordering::Relaxed)
+                .min(total_bytes);
+            callback_clone(BatchByteProgress {
+                current_files: done_files,
+                total_files,
+                downloaded_bytes: cur_bytes,
+                total_bytes,
+                file_name: sized.task.display_name,
             });
 
             Ok(())

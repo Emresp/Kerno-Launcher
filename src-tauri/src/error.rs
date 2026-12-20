@@ -57,14 +57,29 @@ pub enum KernoError {
     #[error("Şu anda devam eden başka bir sürüm kurulumu var. Lütfen bitmesini bekleyin.")]
     InstallInProgress,
 
+    #[error("Şu anda devam eden başka bir Java kurulumu var. Lütfen bitmesini bekleyin.")]
+    JavaInstallInProgress,
+
     #[error("Oyun zaten çalışıyor. Yeni bir oturum başlatmak için mevcut oyunu kapatın.")]
     GameAlreadyRunning,
 
-    #[error("Bu Minecraft sürümü için Java {required} gerekiyor ancak sistemde uygun Java bulunamadı. Lütfen Adoptium/Temurin üzerinden Java {required} kurun.")]
+    #[error("Oyun çalışırken yönetilen Java sürümü silinemez. Lütfen önce oyunu kapatın.")]
+    CannotDeleteWhileGameRunning,
+
+    #[error("Bu Minecraft sürümü için Java {required} gerekiyor ancak sistemde veya Kerno içinde uygun Java bulunamadı. Lütfen yukarıdaki 'Java {required} Kur' butonunu kullanarak kurun.")]
     JavaNotFound { required: u32 },
 
-    #[error("Bu Minecraft sürümü için en az Java {required} gerekiyor (sistemde tespit edilen: {found}). Lütfen Java {required} kurun.")]
+    #[error("Bu Minecraft sürümü için en az Java {required} gerekiyor (sistemde tespit edilen: {found}). Lütfen yukarıdaki 'Java {required} Kur' butonunu kullanarak kurun.")]
     IncompatibleJava { required: u32, found: String },
+
+    #[error("Geçersiz Java bileşen adı: {0}")]
+    InvalidRuntimeComponent(String),
+
+    #[error("Seçilen Java bileşeni ({0}) resmi Mojang Windows x64 manifestinde bulunamadı.")]
+    RuntimeComponentNotFound(String),
+
+    #[error("İndirilen Java runtime doğrulaması başarısız oldu: {0}")]
+    RuntimeVerificationFailed(String),
 
     #[error("Güvenlik ihlali: Native arşivinde Zip Slip (yol kaçışı) tespit edildi: {0}")]
     ZipSlipDetected(String),

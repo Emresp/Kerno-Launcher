@@ -21,9 +21,30 @@ export interface JavaVersionStatus {
   status: "ready" | "mismatch" | "missing";
   compatible: boolean;
   required_major: number;
+  required_component: string;
   detected_major: number | null;
+  source: "system" | "managed" | null;
   installed_majors: number[];
   selected_path: string | null;
+}
+
+export interface JavaRuntimeProgressEvent {
+  component: string;
+  stage: "manifest" | "downloading" | "verifying" | "done" | string;
+  current_files: number;
+  total_files: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  file_name: string;
+}
+
+export interface ManagedRuntimeInfo {
+  component: string;
+  major_version: number | null;
+  size_bytes: number;
+  valid: boolean;
+  java_path: string;
 }
 
 export interface ProgressEvent {

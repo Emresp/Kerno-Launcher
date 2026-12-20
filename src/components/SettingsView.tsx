@@ -1,14 +1,19 @@
 import { useState } from "react";
-import type { Config } from "../types";
+import type { Config, ManagedRuntimeInfo } from "../types";
 
 interface SettingsViewProps {
   config: Config;
   busy: boolean;
   saving: boolean;
+  gameRunning: boolean;
   usernameValid: boolean;
+  managedRuntimes: ManagedRuntimeInfo[];
+  loadingRuntimes: boolean;
+  deletingRuntime: string | null;
   onChangeConfig: (next: Config) => void;
   onSave: () => Promise<void>;
   onOpenGameDir: () => Promise<void>;
+  onDeleteRuntime: (component: string) => Promise<void>;
 }
 
 const RAM_PRESETS: Array<{ label: string; mb: number }> = [
@@ -21,18 +26,30 @@ const RAM_PRESETS: Array<{ label: string; mb: number }> = [
 const MIN_RAM_MB = 512;
 const MAX_RAM_MB = 32768;
 
+function formatDiskMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function SettingsView({
   config,
   busy,
   saving,
+  gameRunning,
   usernameValid,
+  managedRuntimes,
+  loadingRuntimes,
+  deletingRuntime,
   onChangeConfig,
   onSave,
   onOpenGameDir,
+  onDeleteRuntime,
 }: SettingsViewProps) {
   const isPreset = RAM_PRESETS.some((p) => p.mb === config.ram_mb);
   const [customMode, setCustomMode] = useState<boolean>(!isPreset);
   const [openingDir, setOpeningDir] = useState<boolean>(false);
+  const [confirmDeleteComponent, setConfirmDeleteComponent] = useState<
+    string | null
+  >(null);
 
   const ramValid =
     Number.isInteger(config.ram_mb) &&
@@ -56,12 +73,17 @@ export function SettingsView({
     await onSave();
   };
 
+  const handleConfirmDelete = async (component: string) => {
+    setConfirmDeleteComponent(null);
+    await onDeleteRuntime(component);
+  };
+
   return (
     <form
       onSubmit={handleSubmit}
-      className="flex min-h-0 flex-1 flex-col justify-between gap-4"
+      className="flex min-h-0 flex-1 flex-col justify-between gap-3.5"
     >
-      <div className="space-y-4">
+      <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto pr-0.5">
         {/* Bellek (RAM) Ayarı */}
         <section className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
           <div className="flex items-center justify-between">
@@ -119,10 +141,7 @@ export function SettingsView({
 
           {showCustomInput && (
             <div className="flex items-center gap-3 pt-1">
-              <label
-                htmlFor="custom-ram-mb"
-                className="text-xs text-zinc-400"
-              >
+              <label htmlFor="custom-ram-mb" className="text-xs text-zinc-400">
                 Özel Değer (MB):
               </label>
               <input
@@ -212,10 +231,111 @@ export function SettingsView({
             </button>
           </div>
         </section>
+
+        {/* Yönetilen Java Sürümleri */}
+        <section className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-semibold text-zinc-200">
+                Yönetilen Java Sürümleri
+              </h2>
+              <p className="text-[11px] text-zinc-500">
+                Kerno tarafından <code className="font-mono">mc_data/runtimes/</code>{" "}
+                altına izole kurulan resmi Mojang Java sürümleri.
+              </p>
+            </div>
+            {managedRuntimes.length > 0 && (
+              <span className="shrink-0 font-mono text-[11px] text-zinc-400">
+                {managedRuntimes.length} kurulum
+              </span>
+            )}
+          </div>
+
+          {loadingRuntimes ? (
+            <p className="text-xs text-zinc-500">
+              Yönetilen Java sürümleri taranıyor...
+            </p>
+          ) : managedRuntimes.length === 0 ? (
+            <p className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3 py-2.5 text-xs text-zinc-500">
+              Henüz Kerno tarafından kurulmuş izole bir Java sürümü yok.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {managedRuntimes.map((rt) => {
+                const isConfirming = confirmDeleteComponent === rt.component;
+                const isDeleting = deletingRuntime === rt.component;
+                return (
+                  <div
+                    key={rt.component}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-950/75 px-3 py-2"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span className="truncate font-mono text-xs font-medium text-zinc-200">
+                        {rt.component}
+                      </span>
+                      {rt.major_version !== null ? (
+                        <span className="shrink-0 rounded-full border border-emerald-800/70 bg-emerald-950/50 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                          Java {rt.major_version}
+                        </span>
+                      ) : (
+                        <span className="shrink-0 rounded-full border border-amber-800/70 bg-amber-950/50 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                          Eksik / Doğrulanamadı
+                        </span>
+                      )}
+                      <span className="shrink-0 font-mono text-[11px] text-zinc-400">
+                        {formatDiskMb(rt.size_bytes)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {isConfirming ? (
+                        <>
+                          <span className="text-[11px] text-red-300">
+                            Silinsin mi?
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busy || gameRunning || isDeleting}
+                            onClick={() => void handleConfirmDelete(rt.component)}
+                            className="rounded-md border border-red-700/80 bg-red-900/60 px-2.5 py-1 text-[11px] font-semibold text-red-100 transition hover:bg-red-800/80 disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            Onayla
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDeleting}
+                            onClick={() => setConfirmDeleteComponent(null)}
+                            className="rounded-md border border-zinc-700 bg-zinc-800 px-2 py-1 text-[11px] text-zinc-300 transition hover:bg-zinc-700"
+                          >
+                            Vazgeç
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy || gameRunning || Boolean(deletingRuntime)}
+                          title={
+                            gameRunning
+                              ? "Oyun çalışırken Java sürümü silinemez"
+                              : `${rt.component} klasörünü sil`
+                          }
+                          onClick={() => setConfirmDeleteComponent(rt.component)}
+                          className="rounded-md border border-red-900/70 bg-red-950/40 px-2.5 py-1 text-[11px] font-medium text-red-300 transition hover:border-red-700/80 hover:bg-red-900/50 disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          {isDeleting ? "Siliniyor..." : "Sil"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       </div>
 
       {/* Kaydet Çubuğu */}
-      <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
+      <div className="flex shrink-0 items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
         <span className="text-xs text-zinc-500">
           {!usernameValid
             ? "Kaydetmek için Oyna sekmesindeki kullanıcı adı geçerli olmalıdır."

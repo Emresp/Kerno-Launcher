@@ -91,7 +91,7 @@ export function Sidebar({
                 Kerno
               </span>
               <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-400">
-                v0.2.0
+                v0.3.0
               </span>
             </div>
             <p className="truncate text-[11px] text-zinc-500">
