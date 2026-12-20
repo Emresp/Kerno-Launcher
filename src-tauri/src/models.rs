@@ -20,3 +20,12 @@ pub struct VersionSummary {
     pub release_time: String,
     pub url: String,
 }
+
+/// `download-progress` Tauri olayı için ilerleme yükü (PLAN.md Bölüm 4).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProgressEvent {
+    pub stage: String,
+    pub current: usize,
+    pub total: usize,
+    pub file_name: String,
+}

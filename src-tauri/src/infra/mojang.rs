@@ -1,14 +1,19 @@
-//! Resmi Mojang sürüm manifestini çekme ve kararlı (`release`) sürümleri ayrıştırma.
+//! Resmi Mojang sürüm manifesti, sürüm detay JSON'u ve asset indeksi ayrıştırma.
 
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::error::KernoError;
+use crate::infra::downloader::{build_http_client, validate_mojang_url, DownloadTask};
 use crate::models::VersionSummary;
 
 /// PLAN.md Bölüm 2 kapsamında izin verilen resmi Mojang manifest adresi.
 const VERSION_MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+
+/// Resmi Mojang asset indirme sunucusu.
+const RESOURCES_BASE_URL: &str = "https://resources.download.minecraft.net";
 
 #[derive(Debug, Deserialize)]
 struct MojangVersionManifest {
@@ -23,16 +28,135 @@ struct MojangVersionEntry {
     url: String,
     #[serde(rename = "releaseTime")]
     release_time: String,
+    #[serde(default)]
+    sha1: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManifestVersionMeta {
+    pub id: String,
+    pub url: String,
+    pub sha1: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VersionDetails {
+    pub id: String,
+    pub downloads: VersionDownloads,
+    #[serde(rename = "assetIndex")]
+    pub asset_index: AssetIndexRef,
+    #[serde(default)]
+    pub libraries: Vec<MojangLibrary>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VersionDownloads {
+    pub client: DownloadArtifact,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AssetIndexRef {
+    pub id: String,
+    pub sha1: String,
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadArtifact {
+    #[serde(default)]
+    pub path: Option<String>,
+    pub sha1: String,
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MojangLibrary {
+    pub name: String,
+    #[serde(default)]
+    pub downloads: Option<LibraryDownloads>,
+    #[serde(default)]
+    pub rules: Option<Vec<LibraryRule>>,
+    #[serde(default)]
+    pub natives: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LibraryDownloads {
+    #[serde(default)]
+    pub artifact: Option<DownloadArtifact>,
+    #[serde(default)]
+    pub classifiers: Option<HashMap<String, DownloadArtifact>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LibraryRule {
+    pub action: String,
+    #[serde(default)]
+    pub os: Option<OsRule>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OsRule {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AssetIndexFile {
+    pub objects: HashMap<String, AssetObject>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AssetObject {
+    pub hash: String,
 }
 
 /// Resmi Mojang sunucusundan yalnızca kararlı (`release`) sürümleri çeker.
 pub async fn fetch_release_versions() -> Result<Vec<VersionSummary>, KernoError> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .user_agent("Kerno-Launcher/0.1.0")
-        .build()
-        .map_err(|_| KernoError::NetworkUnavailable)?;
+    let client = build_http_client()?;
+    let entries = fetch_manifest_entries(&client).await?;
+
+    let releases = entries
+        .into_iter()
+        .filter(|entry| entry.version_type == "release")
+        .map(|entry| VersionSummary {
+            id: entry.id,
+            version_type: entry.version_type,
+            release_time: entry.release_time,
+            url: entry.url,
+        })
+        .collect();
+
+    Ok(releases)
+}
+
+/// Seçilen `version_id` için manifest meta bilgisini (URL ve SHA-1) getirir.
+pub async fn fetch_version_meta(
+    client: &reqwest::Client,
+    version_id: &str,
+) -> Result<ManifestVersionMeta, KernoError> {
+    let entries = fetch_manifest_entries(client).await?;
+
+    let found = entries
+        .into_iter()
+        .find(|entry| entry.id == version_id && entry.version_type == "release")
+        .ok_or_else(|| KernoError::VersionNotFound(version_id.to_string()))?;
+
+    validate_mojang_url(&found.url)?;
+
+    Ok(ManifestVersionMeta {
+        id: found.id,
+        url: found.url,
+        sha1: found.sha1,
+    })
+}
+
+async fn fetch_manifest_entries(
+    client: &reqwest::Client,
+) -> Result<Vec<MojangVersionEntry>, KernoError> {
+    validate_mojang_url(VERSION_MANIFEST_URL)?;
 
     let response = client
         .get(VERSION_MANIFEST_URL)
@@ -55,17 +179,412 @@ pub async fn fetch_release_versions() -> Result<Vec<VersionSummary>, KernoError>
         .await
         .map_err(|err| KernoError::ManifestParse(err.to_string()))?;
 
-    let releases = manifest
-        .versions
-        .into_iter()
-        .filter(|entry| entry.version_type == "release")
-        .map(|entry| VersionSummary {
-            id: entry.id,
-            version_type: entry.version_type,
-            release_time: entry.release_time,
-            url: entry.url,
-        })
-        .collect();
+    Ok(manifest.versions)
+}
 
-    Ok(releases)
+pub fn parse_version_details(raw_json: &str) -> Result<VersionDetails, KernoError> {
+    serde_json::from_str::<VersionDetails>(raw_json)
+        .map_err(|err| KernoError::ManifestParse(err.to_string()))
+}
+
+pub fn parse_asset_index(raw_json: &str) -> Result<AssetIndexFile, KernoError> {
+    serde_json::from_str::<AssetIndexFile>(raw_json)
+        .map_err(|err| KernoError::ManifestParse(err.to_string()))
+}
+
+/// Manifestten gelen göreli yolu yol kaçışı (`..`, kök yol vb.) korumasıyla `base` altına birleştirir.
+pub fn safe_join_relative(base: &Path, relative: &str) -> Result<PathBuf, KernoError> {
+    let normalized = relative.replace('\\', "/");
+    if normalized.is_empty() {
+        return Err(KernoError::InvalidManifestPath(relative.to_string()));
+    }
+
+    let mut result = base.to_path_buf();
+    for component in Path::new(&normalized).components() {
+        match component {
+            Component::Normal(part) => result.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(KernoError::InvalidManifestPath(relative.to_string()));
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+fn current_mojang_os_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "osx"
+    } else {
+        "linux"
+    }
+}
+
+fn current_mojang_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86" => "x86",
+        "aarch64" => "arm64",
+        _ => "x86_64",
+    }
+}
+
+fn current_arch_bits() -> &'static str {
+    if cfg!(target_pointer_width = "32") {
+        "32"
+    } else {
+        "64"
+    }
+}
+
+/// Mojang kütüphane `rules` listesini belirtilen işletim sistemi ve mimariye göre değerlendirir.
+pub fn library_allowed_for_os(rules: Option<&[LibraryRule]>, os_name: &str, arch: &str) -> bool {
+    let Some(rules) = rules else {
+        return true;
+    };
+    if rules.is_empty() {
+        return true;
+    }
+
+    let mut allowed = false;
+    for rule in rules {
+        let matches = match &rule.os {
+            None => true,
+            Some(os_rule) => {
+                let name_matches = os_rule
+                    .name
+                    .as_deref()
+                    .map(|n| n.eq_ignore_ascii_case(os_name))
+                    .unwrap_or(true);
+
+                let arch_matches = os_rule
+                    .arch
+                    .as_deref()
+                    .map(|a| {
+                        let a_lower = a.to_ascii_lowercase();
+                        match arch {
+                            "x86" => a_lower == "x86" || a_lower == "i386",
+                            "arm64" => a_lower == "arm64" || a_lower == "aarch64",
+                            _ => a_lower == "x86_64" || a_lower == "amd64" || a_lower == "x64",
+                        }
+                    })
+                    .unwrap_or(true);
+
+                name_matches && arch_matches
+            }
+        };
+
+        if matches {
+            allowed = rule.action == "allow";
+        }
+    }
+
+    allowed
+}
+
+/// Maven koordinatından (`group:artifact:version[:classifier]`) göreli kütüphane yolu türetir.
+fn maven_name_to_relative_path(name: &str) -> Result<String, KernoError> {
+    let parts: Vec<&str> = name.split(':').collect();
+    if parts.len() < 3 {
+        return Err(KernoError::InvalidManifestPath(name.to_string()));
+    }
+
+    let group_path = parts[0].replace('.', "/");
+    let artifact = parts[1];
+    let version = parts[2];
+    let file_name = if parts.len() >= 4 {
+        format!("{artifact}-{version}-{}.jar", parts[3])
+    } else {
+        format!("{artifact}-{version}.jar")
+    };
+
+    Ok(format!("{group_path}/{artifact}/{version}/{file_name}"))
+}
+
+/// İstemci `.jar`, işletim sistemine uygun kütüphaneler, native `.jar`'lar ve asset dosyaları için
+/// yinelenmeyen tam indirme listesini oluşturur.
+pub fn build_version_download_tasks(
+    game_dir: &Path,
+    details: &VersionDetails,
+    asset_index: &AssetIndexFile,
+) -> Result<Vec<DownloadTask>, KernoError> {
+    build_version_download_tasks_for_platform(
+        game_dir,
+        details,
+        asset_index,
+        current_mojang_os_name(),
+        current_mojang_arch(),
+        current_arch_bits(),
+    )
+}
+
+pub fn build_version_download_tasks_for_platform(
+    game_dir: &Path,
+    details: &VersionDetails,
+    asset_index: &AssetIndexFile,
+    os_name: &str,
+    arch: &str,
+    arch_bits: &str,
+) -> Result<Vec<DownloadTask>, KernoError> {
+    let mut tasks = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+
+    // 1. İstemci `.jar` dosyası (`versions/<id>/<id>.jar`)
+    validate_mojang_url(&details.downloads.client.url)?;
+    let client_jar_rel = format!("versions/{}/{}.jar", details.id, details.id);
+    let client_jar_path = safe_join_relative(game_dir, &client_jar_rel)?;
+    if seen_paths.insert(client_jar_path.clone()) {
+        tasks.push(DownloadTask {
+            url: details.downloads.client.url.clone(),
+            dest_path: client_jar_path,
+            expected_sha1: Some(details.downloads.client.sha1.clone()),
+            stage: "client".to_string(),
+            display_name: format!("{}.jar", details.id),
+        });
+    }
+
+    // 2. İşletim sistemi kurallarına göre filtrelenmiş kütüphaneler ve native `.jar` dosyaları
+    let libraries_dir = game_dir.join("libraries");
+    for lib in &details.libraries {
+        if !library_allowed_for_os(lib.rules.as_deref(), os_name, arch) {
+            continue;
+        }
+
+        let Some(downloads) = &lib.downloads else {
+            continue;
+        };
+
+        // 2a. Ana kütüphane (veya modern 1.19+ sürümlerdeki natives-windows artifact'i)
+        if let Some(artifact) = &downloads.artifact {
+            validate_mojang_url(&artifact.url)?;
+            let rel_path = match &artifact.path {
+                Some(p) if !p.is_empty() => p.clone(),
+                _ => maven_name_to_relative_path(&lib.name)?,
+            };
+            let dest_path = safe_join_relative(&libraries_dir, &rel_path)?;
+            if seen_paths.insert(dest_path.clone()) {
+                let stage = if rel_path.contains("natives") || lib.name.contains("natives") {
+                    "natives"
+                } else {
+                    "libraries"
+                };
+                let display_name = dest_path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| lib.name.clone());
+
+                tasks.push(DownloadTask {
+                    url: artifact.url.clone(),
+                    dest_path,
+                    expected_sha1: Some(artifact.sha1.clone()),
+                    stage: stage.to_string(),
+                    display_name,
+                });
+            }
+        }
+
+        // 2b. Eski sürümlerde (1.8-1.18) `natives` + `classifiers` ile tanımlanan Windows native `.jar`'ları
+        if let (Some(natives_map), Some(classifiers)) = (&lib.natives, &downloads.classifiers) {
+            if let Some(raw_classifier_key) = natives_map.get(os_name) {
+                let classifier_key = raw_classifier_key.replace("${arch}", arch_bits);
+                if let Some(native_artifact) = classifiers.get(&classifier_key) {
+                    validate_mojang_url(&native_artifact.url)?;
+                    let rel_path = match &native_artifact.path {
+                        Some(p) if !p.is_empty() => p.clone(),
+                        _ => {
+                            let base_rel = maven_name_to_relative_path(&lib.name)?;
+                            base_rel.replace(".jar", &format!("-{classifier_key}.jar"))
+                        }
+                    };
+                    let dest_path = safe_join_relative(&libraries_dir, &rel_path)?;
+                    if seen_paths.insert(dest_path.clone()) {
+                        let display_name = dest_path
+                            .file_name()
+                            .map(|f| f.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| classifier_key.clone());
+
+                        tasks.push(DownloadTask {
+                            url: native_artifact.url.clone(),
+                            dest_path,
+                            expected_sha1: Some(native_artifact.sha1.clone()),
+                            stage: "natives".to_string(),
+                            display_name,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Asset nesneleri (`assets/objects/<hh>/<hash>`) — aynı hash'e sahip kayıtlar tekilleştirilir
+    let objects_dir = game_dir.join("assets").join("objects");
+    let mut sorted_assets: Vec<(&String, &AssetObject)> = asset_index.objects.iter().collect();
+    sorted_assets.sort_by(|a, b| a.0.cmp(b.0));
+
+    for (logical_name, asset) in sorted_assets {
+        let hash = asset.hash.trim();
+        if hash.len() < 2 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(KernoError::InvalidManifestPath(hash.to_string()));
+        }
+
+        let prefix = &hash[0..2];
+        let dest_path = objects_dir.join(prefix).join(hash);
+        if seen_paths.insert(dest_path.clone()) {
+            let url = format!("{RESOURCES_BASE_URL}/{prefix}/{hash}");
+            validate_mojang_url(&url)?;
+            tasks.push(DownloadTask {
+                url,
+                dest_path,
+                expected_sha1: Some(hash.to_string()),
+                stage: "assets".to_string(),
+                display_name: logical_name.clone(),
+            });
+        }
+    }
+
+    Ok(tasks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_library_rules_filter_correctly() {
+        let allow_windows = vec![LibraryRule {
+            action: "allow".to_string(),
+            os: Some(OsRule {
+                name: Some("windows".to_string()),
+                arch: None,
+            }),
+        }];
+        assert!(library_allowed_for_os(Some(&allow_windows), "windows", "x86_64"));
+        assert!(!library_allowed_for_os(Some(&allow_windows), "osx", "x86_64"));
+
+        let allow_all_except_osx = vec![
+            LibraryRule {
+                action: "allow".to_string(),
+                os: None,
+            },
+            LibraryRule {
+                action: "disallow".to_string(),
+                os: Some(OsRule {
+                    name: Some("osx".to_string()),
+                    arch: None,
+                }),
+            },
+        ];
+        assert!(library_allowed_for_os(
+            Some(&allow_all_except_osx),
+            "windows",
+            "x86_64"
+        ));
+        assert!(!library_allowed_for_os(
+            Some(&allow_all_except_osx),
+            "osx",
+            "x86_64"
+        ));
+
+        let x86_only = vec![LibraryRule {
+            action: "allow".to_string(),
+            os: Some(OsRule {
+                name: Some("windows".to_string()),
+                arch: Some("x86".to_string()),
+            }),
+        }];
+        assert!(!library_allowed_for_os(Some(&x86_only), "windows", "x86_64"));
+        assert!(library_allowed_for_os(Some(&x86_only), "windows", "x86"));
+    }
+
+    #[test]
+    fn build_tasks_filters_os_and_deduplicates_assets() {
+        let version_json = r#"{
+            "id": "1.21.4",
+            "downloads": {
+                "client": {
+                    "sha1": "1111111111111111111111111111111111111111",
+                    "url": "https://piston-data.mojang.com/v1/objects/1111/client.jar"
+                }
+            },
+            "assetIndex": {
+                "id": "19",
+                "sha1": "2222222222222222222222222222222222222222",
+                "url": "https://piston-meta.mojang.com/v1/packages/2222/19.json"
+            },
+            "libraries": [
+                {
+                    "name": "org.lwjgl:lwjgl:3.3.3",
+                    "downloads": {
+                        "artifact": {
+                            "path": "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar",
+                            "sha1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar"
+                        }
+                    }
+                },
+                {
+                    "name": "org.lwjgl:lwjgl:3.3.3:natives-macos",
+                    "rules": [{ "action": "allow", "os": { "name": "osx" } }],
+                    "downloads": {
+                        "artifact": {
+                            "path": "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-macos.jar",
+                            "sha1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-macos.jar"
+                        }
+                    }
+                },
+                {
+                    "name": "org.lwjgl:lwjgl:3.3.3:natives-windows",
+                    "natives": { "windows": "natives-windows-${arch}" },
+                    "downloads": {
+                        "classifiers": {
+                            "natives-windows-64": {
+                                "path": "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows-64.jar",
+                                "sha1": "cccccccccccccccccccccccccccccccccccccccc",
+                                "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows-64.jar"
+                            }
+                        }
+                    }
+                }
+            ]
+        }"#;
+
+        let asset_json = r#"{
+            "objects": {
+                "icons/icon_16x16.png": { "hash": "abcdef0123456789abcdef0123456789abcdef01" },
+                "icons/duplicate_icon.png": { "hash": "abcdef0123456789abcdef0123456789abcdef01" }
+            }
+        }"#;
+
+        let details = parse_version_details(version_json).expect("parse version");
+        let assets = parse_asset_index(asset_json).expect("parse assets");
+
+        let tasks = build_version_download_tasks_for_platform(
+            Path::new("C:/test/mc_data"),
+            &details,
+            &assets,
+            "windows",
+            "x86_64",
+            "64",
+        )
+        .expect("build tasks");
+
+        // 1 client + 1 common lib + 1 windows native + 1 deduplicated asset = 4 görev
+        assert_eq!(tasks.len(), 4);
+        assert!(tasks.iter().any(|t| t.stage == "client"));
+        assert!(tasks.iter().any(|t| t.stage == "libraries"));
+        assert!(tasks.iter().any(|t| t.stage == "natives"));
+        assert_eq!(tasks.iter().filter(|t| t.stage == "assets").count(), 1);
+        assert!(!tasks.iter().any(|t| t.display_name.contains("macos")));
+    }
+
+    #[test]
+    fn safe_join_blocks_path_traversal() {
+        let base = Path::new("C:/Kerno/mc_data");
+        assert!(safe_join_relative(base, "org/lwjgl/test.jar").is_ok());
+        assert!(safe_join_relative(base, "../disari.jar").is_err());
+        assert!(safe_join_relative(base, "/etc/passwd").is_err());
+    }
 }

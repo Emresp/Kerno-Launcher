@@ -13,3 +13,10 @@ export interface VersionSummary {
   release_time: string;
   url: string;
 }
+
+export interface ProgressEvent {
+  stage: string;
+  current: number;
+  total: number;
+  file_name: string;
+}

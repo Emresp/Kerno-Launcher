@@ -30,6 +30,32 @@ pub enum KernoError {
 
     #[error("Mojang sürüm listesi ayrıştırılamadı: {0}")]
     ManifestParse(String),
+
+    #[error("Seçilen sürüm ({0}) Mojang manifestinde bulunamadı.")]
+    VersionNotFound(String),
+
+    #[error("Güvenlik ihlali: İzin verilmeyen adrese istek engellendi ({0}).")]
+    DisallowedHost(String),
+
+    #[error("Manifest içinde geçersiz dosya yolu tespit edildi: {0}")]
+    InvalidManifestPath(String),
+
+    #[error("Dosya bütünlük doğrulaması (SHA-1) başarısız: {file_name} (beklenen: {expected}, hesaplanan: {actual})")]
+    Sha1Mismatch {
+        file_name: String,
+        expected: String,
+        actual: String,
+    },
+
+    #[error("{file_name} indirilemedi ({attempts} deneme sonrası): {reason}")]
+    DownloadFailed {
+        file_name: String,
+        attempts: u32,
+        reason: String,
+    },
+
+    #[error("Şu anda devam eden başka bir sürüm kurulumu var. Lütfen bitmesini bekleyin.")]
+    InstallInProgress,
 }
 
 impl From<KernoError> for String {
