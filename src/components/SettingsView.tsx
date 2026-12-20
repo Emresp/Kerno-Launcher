@@ -1,8 +1,14 @@
 import { useState } from "react";
-import type { Config, ManagedRuntimeInfo } from "../types";
+import type {
+  Config,
+  ManagedRuntimeInfo,
+  Profile,
+  UpdateCheckResult,
+} from "../types";
 
 interface SettingsViewProps {
   config: Config;
+  activeProfile: Profile | null;
   busy: boolean;
   saving: boolean;
   gameRunning: boolean;
@@ -10,10 +16,13 @@ interface SettingsViewProps {
   managedRuntimes: ManagedRuntimeInfo[];
   loadingRuntimes: boolean;
   deletingRuntime: string | null;
+  checkingUpdate: boolean;
+  updateResult: UpdateCheckResult | null;
   onChangeConfig: (next: Config) => void;
   onSave: () => Promise<void>;
   onOpenGameDir: () => Promise<void>;
   onDeleteRuntime: (component: string) => Promise<void>;
+  onCheckForUpdates: () => Promise<void>;
 }
 
 const RAM_PRESETS: Array<{ label: string; mb: number }> = [
@@ -32,6 +41,7 @@ function formatDiskMb(bytes: number): string {
 
 export function SettingsView({
   config,
+  activeProfile,
   busy,
   saving,
   gameRunning,
@@ -39,10 +49,13 @@ export function SettingsView({
   managedRuntimes,
   loadingRuntimes,
   deletingRuntime,
+  checkingUpdate,
+  updateResult,
   onChangeConfig,
   onSave,
   onOpenGameDir,
   onDeleteRuntime,
+  onCheckForUpdates,
 }: SettingsViewProps) {
   const isPreset = RAM_PRESETS.some((p) => p.mb === config.ram_mb);
   const [customMode, setCustomMode] = useState<boolean>(!isPreset);
@@ -50,6 +63,17 @@ export function SettingsView({
   const [confirmDeleteComponent, setConfirmDeleteComponent] = useState<
     string | null
   >(null);
+  const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
+
+  const handleCopyReleaseUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedUrl(true);
+      window.setTimeout(() => setCopiedUrl(false), 1800);
+    } catch {
+      // Pano erişimi yoksa sessiz geç
+    }
+  };
 
   const ramValid =
     Number.isInteger(config.ram_mb) &&
@@ -92,7 +116,7 @@ export function SettingsView({
                 Bellek (RAM) Limiti
               </h2>
               <p className="text-[11px] text-zinc-500">
-                JVM başlangıç bellek üst sınırı (-Xmx)
+                Genel varsayılan JVM bellek üst sınırı (-Xmx)
               </p>
             </div>
             <span className="rounded-md border border-zinc-800 bg-zinc-950 px-2.5 py-1 font-mono text-xs text-zinc-300">
@@ -174,6 +198,16 @@ export function SettingsView({
               </span>
             </div>
           )}
+
+          {activeProfile && activeProfile.memory_mb !== null && (
+            <p className="text-[11px] text-zinc-500">
+              Not: Aktif profil (<span className="text-zinc-300">{activeProfile.name}</span>) kendi{" "}
+              <span className="font-mono text-zinc-300">
+                {(activeProfile.memory_mb / 1024).toFixed(1)} GB
+              </span>{" "}
+              limitini kullanıyor; profil bazlı RAM&apos;i Profiller sekmesinden düzenleyebilirsiniz.
+            </p>
+          )}
         </section>
 
         {/* İzole Oyun Dizini */}
@@ -184,7 +218,7 @@ export function SettingsView({
                 Oyun Dizini (mc_data)
               </h2>
               <p className="text-[11px] text-zinc-500">
-                Sürümler, kayıtlı dünyalar ve varlıklar bu klasörde izole tutulur.
+                Paylaşılan sürüm/Java dosyaları ve izole profiller (<code className="font-mono">instances/</code>) burada tutulur.
               </p>
             </div>
             {!gameDirValid && (
@@ -329,6 +363,72 @@ export function SettingsView({
                   </div>
                 );
               })}
+            </div>
+          )}
+        </section>
+
+        {/* Manuel Güncelleme Denetle */}
+        <section className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-xs font-semibold text-zinc-200">
+                Uygulama Güncellemeleri
+              </h2>
+              <p className="text-[11px] text-zinc-500">
+                Mevcut sürüm: <span className="font-mono text-zinc-300">v0.4.0</span> • Arka planda otomatik kontrol yapılmaz; yalnızca tıkladığınızda GitHub Releases sorgulanır.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={() => void onCheckForUpdates()}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <svg
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.75}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className={`h-3.5 w-3.5 text-zinc-300 ${checkingUpdate ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              >
+                <path d="M16 10a6 6 0 1 1-1.55-4.02" />
+                <path d="M16 4v2.75h-2.75" />
+              </svg>
+              <span>{checkingUpdate ? "Denetleniyor..." : "Güncelleme Denetle"}</span>
+            </button>
+          </div>
+
+          {updateResult && (
+            <div
+              className={`rounded-lg border px-3 py-2.5 text-xs ${
+                updateResult.status === "update_available"
+                  ? "border-emerald-800/80 bg-emerald-950/45 text-emerald-200"
+                  : updateResult.status === "up_to_date"
+                    ? "border-zinc-700/80 bg-zinc-950/75 text-zinc-200"
+                    : "border-amber-900/70 bg-amber-950/35 text-amber-200"
+              }`}
+            >
+              <p className="leading-snug">{updateResult.message}</p>
+              {updateResult.update_available && updateResult.release_url && (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-emerald-900/60 pt-2">
+                  <span className="truncate font-mono text-[11px] text-emerald-300/90">
+                    {updateResult.release_url}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyReleaseUrl(updateResult.release_url!)
+                    }
+                    className="shrink-0 rounded-md border border-emerald-700/70 bg-emerald-900/50 px-2.5 py-1 text-[11px] font-medium text-emerald-100 transition hover:bg-emerald-800/60"
+                  >
+                    {copiedUrl ? "Kopyalandı" : "Bağlantıyı Kopyala"}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </section>

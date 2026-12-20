@@ -2,26 +2,33 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { JavaInstallModal } from "./components/JavaInstallModal";
 import { JavaStatusBadge } from "./components/JavaStatusBadge";
 import { LogViewer } from "./components/LogViewer";
+import { ProfileModal } from "./components/ProfileModal";
+import { ProfilesView } from "./components/ProfilesView";
 import { JavaRuntimeProgressBar, ProgressBar } from "./components/ProgressBar";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
-import { VersionSelect } from "./components/VersionSelect";
 import {
+  checkForUpdates,
   checkJavaForVersion,
+  createProfile,
   deleteManagedRuntime,
+  deleteProfile,
   fetchVersions,
   installJavaRuntime,
   installVersion,
   launchGame,
   listInstalledVersions,
   listManagedRuntimes,
+  listProfiles,
   loadConfig,
   onDownloadProgress,
   onGameExit,
   onGameLog,
   onJavaRuntimeProgress,
   openGameDir,
+  openProfileDir,
   saveConfig,
+  updateProfile,
 } from "./services/tauri";
 import type {
   Config,
@@ -29,8 +36,10 @@ import type {
   JavaRuntimeProgressEvent,
   JavaVersionStatus,
   ManagedRuntimeInfo,
+  Profile,
   ProgressEvent,
   TabId,
+  UpdateCheckResult,
   VersionSummary,
 } from "./types";
 
@@ -59,6 +68,25 @@ function getUsernameError(username: string): string | null {
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>("play");
   const [config, setConfig] = useState<Config | null>(null);
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [profileModalOpen, setProfileModalOpen] = useState<boolean>(false);
+  const [profileModalMode, setProfileModalMode] = useState<"create" | "edit">(
+    "create"
+  );
+  const [editingProfile, setEditingProfile] = useState<Profile | null>(null);
+  const [savingProfile, setSavingProfile] = useState<boolean>(false);
+  const [deletingProfileId, setDeletingProfileId] = useState<string | null>(
+    null
+  );
+  const [openingDirProfileId, setOpeningDirProfileId] = useState<string | null>(
+    null
+  );
+
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(
+    null
+  );
+
   const [versions, setVersions] = useState<VersionSummary[]>([]);
   const [installedVersions, setInstalledVersions] = useState<string[]>([]);
   const [loadingVersions, setLoadingVersions] = useState<boolean>(true);
@@ -96,7 +124,17 @@ export default function App() {
       setInstalledVersions(installed);
       return installed;
     } catch {
-      return [];
+      return [] as string[];
+    }
+  }, []);
+
+  const refreshProfiles = useCallback(async () => {
+    try {
+      const list = await listProfiles();
+      setProfiles(list);
+      return list;
+    } catch {
+      return [] as Profile[];
     }
   }, []);
 
@@ -126,16 +164,30 @@ export default function App() {
         refreshInstalledVersions(),
       ]);
       setVersions(list);
-      setConfig((prev) => {
-        if (!prev) return prev;
-        if (!prev.selected_version) {
-          const fallback = installed[0] ?? list[0]?.id ?? null;
-          if (fallback) {
-            return { ...prev, selected_version: fallback };
+      const fallbackVersion = installed[0] ?? list[0]?.id ?? null;
+
+      // Yalnızca ilk kurulumda henüz sürümü olmayan tek varsayılan profili otomatik doldur
+      if (fallbackVersion) {
+        setProfiles((prevProfiles) => {
+          if (prevProfiles.length === 1 && !prevProfiles[0].version_id) {
+            const first = prevProfiles[0];
+            void updateProfile({
+              id: first.id,
+              name: first.name,
+              version_id: fallbackVersion,
+              memory_mb: first.memory_mb,
+            }).catch(() => {});
+            setConfig((prevCfg) =>
+              prevCfg && prevCfg.active_profile_id === first.id
+                ? { ...prevCfg, selected_version: fallbackVersion }
+                : prevCfg
+            );
+            return [{ ...first, version_id: fallbackVersion }];
           }
-        }
-        return prev;
-      });
+          return prevProfiles;
+        });
+      }
+
       setNotice((prev) => (prev?.type === "error" ? null : prev));
     } catch (err) {
       await refreshInstalledVersions();
@@ -184,7 +236,7 @@ export default function App() {
     []
   );
 
-  // Uygulama açılışında tek seferlik dinleyici kaydı + config + sürüm yükleme
+  // Uygulama açılışında tek seferlik dinleyici kaydı + sıralı config/profil + sürüm yükleme
   useEffect(() => {
     let active = true;
     const unlisteners: Array<() => void> = [];
@@ -244,13 +296,28 @@ export default function App() {
       }
 
       try {
-        const [loaded, installed] = await Promise.all([
-          loadConfig(),
+        // Önce config.json okunur/göç ettirilir, ardından profiller ve kurulu sürümler yüklenir
+        const loaded = await loadConfig();
+        const [installed, loadedProfiles] = await Promise.all([
           listInstalledVersions().catch(() => [] as string[]),
+          listProfiles().catch(() => [] as Profile[]),
         ]);
         if (active) {
+          const matchedProfile =
+            loadedProfiles.find((p) => p.id === loaded.active_profile_id) ??
+            loadedProfiles[0] ??
+            null;
+          const syncedConfig: Config = matchedProfile
+            ? {
+                ...loaded,
+                active_profile_id: matchedProfile.id,
+                selected_version: matchedProfile.version_id,
+              }
+            : loaded;
+
           setInstalledVersions(installed);
-          setConfig(loaded);
+          setProfiles(loadedProfiles);
+          setConfig(syncedConfig);
         }
       } catch (err) {
         if (active) {
@@ -277,9 +344,22 @@ export default function App() {
     };
   }, [handleFetchVersions]);
 
-  const selectedVersion = config?.selected_version ?? null;
+  const activeProfile = useMemo(() => {
+    if (!config || profiles.length === 0) return null;
+    return (
+      profiles.find((p) => p.id === config.active_profile_id) ??
+      profiles[0] ??
+      null
+    );
+  }, [config, profiles]);
 
-  // Sürüm değiştiğinde yalnızca tekil sürüm için Java kontrolü yap
+  const selectedVersion = activeProfile
+    ? activeProfile.version_id
+    : (config?.selected_version ?? null);
+  const effectiveRamMb =
+    activeProfile?.memory_mb ?? config?.ram_mb ?? 2048;
+
+  // Aktif profilin sürümü değiştiğinde yalnızca tekil sürüm için Java kontrolü yap
   useEffect(() => {
     void runJavaCheck(selectedVersion, false);
   }, [selectedVersion, runJavaCheck]);
@@ -304,7 +384,13 @@ export default function App() {
   const usernameValid = config !== null && usernameError === null;
   const gameDirValid = config ? config.game_dir.trim().length > 0 : false;
   const busy =
-    saving || installing || installingJava || launching || gameRunning;
+    saving ||
+    savingProfile ||
+    Boolean(deletingProfileId) ||
+    installing ||
+    installingJava ||
+    launching ||
+    gameRunning;
 
   const persistConfigSilently = useCallback(async (next: Config) => {
     if (!USERNAME_REGEX.test(next.username) || !next.game_dir.trim()) {
@@ -317,13 +403,245 @@ export default function App() {
     }
   }, []);
 
-  const handleVersionChange = (versionId: string | null) => {
-    if (!config) return;
-    const next: Config = { ...config, selected_version: versionId };
-    setConfig(next);
-    setProgress(null);
-    setJavaProgress(null);
-    void persistConfigSilently(next);
+  const handleSelectProfile = useCallback(
+    (profileId: string) => {
+      if (!config || busy) return;
+      const target = profiles.find((p) => p.id === profileId);
+      if (!target) return;
+
+      const nextConfig: Config = {
+        ...config,
+        active_profile_id: target.id,
+        selected_version: target.version_id,
+      };
+      setConfig(nextConfig);
+      setProgress(null);
+      setJavaProgress(null);
+      void persistConfigSilently(nextConfig);
+    },
+    [config, busy, profiles, persistConfigSilently]
+  );
+
+  const openCreateProfileModal = () => {
+    setEditingProfile(null);
+    setProfileModalMode("create");
+    setProfileModalOpen(true);
+  };
+
+  const openEditProfileModal = (profile: Profile) => {
+    setEditingProfile(profile);
+    setProfileModalMode("edit");
+    setProfileModalOpen(true);
+  };
+
+  const handleProfileModalSubmit = async (values: {
+    id?: string;
+    name: string;
+    version_id: string | null;
+    memory_mb: number | null;
+  }) => {
+    if (!config || busy) return;
+    setSavingProfile(true);
+    setNotice(null);
+
+    try {
+      if (profileModalMode === "create") {
+        const created = await createProfile({
+          name: values.name,
+          version_id: values.version_id,
+          memory_mb: values.memory_mb,
+        });
+
+        const nextConfig: Config = {
+          ...config,
+          active_profile_id: created.id,
+          selected_version: created.version_id,
+        };
+        // Önce yeni active_profile_id'yi diske yaz, ardından profil listesini senkronize et
+        await persistConfigSilently(nextConfig);
+        const freshList = await listProfiles().catch(() => [] as Profile[]);
+        const nextProfiles = freshList.some((p) => p.id === created.id)
+          ? freshList
+          : [...(freshList.length > 0 ? freshList : profiles), created];
+
+        setProfiles(nextProfiles);
+        setConfig((prev) =>
+          prev
+            ? {
+                ...prev,
+                active_profile_id: created.id,
+                selected_version: created.version_id,
+              }
+            : nextConfig
+        );
+        setProgress(null);
+        setJavaProgress(null);
+        setProfileModalOpen(false);
+        setEditingProfile(null);
+        setNotice({
+          type: "success",
+          message: `"${created.name}" profili oluşturuldu ve aktif edildi.`,
+        });
+      } else if (values.id) {
+        const updated = await updateProfile({
+          id: values.id,
+          name: values.name,
+          version_id: values.version_id,
+          memory_mb: values.memory_mb,
+        });
+
+        const freshList = await listProfiles().catch(() => [] as Profile[]);
+        const nextProfiles = freshList.some((p) => p.id === updated.id)
+          ? freshList
+          : profiles.map((p) => (p.id === updated.id ? updated : p));
+
+        setProfiles(nextProfiles);
+        const isEditingActive =
+          (activeProfile?.id ?? config.active_profile_id) === updated.id;
+        if (isEditingActive) {
+          const nextConfig: Config = {
+            ...config,
+            active_profile_id: updated.id,
+            selected_version: updated.version_id,
+          };
+          setConfig((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  active_profile_id: updated.id,
+                  selected_version: updated.version_id,
+                }
+              : nextConfig
+          );
+          setProgress(null);
+          setJavaProgress(null);
+          await persistConfigSilently(nextConfig);
+        }
+
+        setProfileModalOpen(false);
+        setEditingProfile(null);
+        setNotice({
+          type: "success",
+          message: `"${updated.name}" profili güncellendi.`,
+        });
+      }
+    } catch (err) {
+      setNotice({
+        type: "error",
+        message:
+          typeof err === "string"
+            ? err
+            : "Profil kaydedilirken bir hata oluştu.",
+      });
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleDeleteProfile = async (profileId: string) => {
+    if (!config || busy || profiles.length <= 1) return;
+    const target = profiles.find((p) => p.id === profileId);
+    if (!target) return;
+
+    setDeletingProfileId(profileId);
+    setNotice(null);
+
+    const wasActive =
+      (activeProfile?.id ?? config.active_profile_id) === profileId;
+
+    try {
+      await deleteProfile(profileId);
+      const reloadedConfig = await loadConfig();
+      const remaining = await listProfiles().catch(() =>
+        profiles.filter((p) => p.id !== profileId)
+      );
+      setProfiles(remaining);
+      setConfig((prev) => {
+        const base = prev ?? reloadedConfig;
+        const desiredId = wasActive
+          ? reloadedConfig.active_profile_id
+          : base.active_profile_id;
+        const resolvedActive =
+          remaining.find((p) => p.id === desiredId) ??
+          remaining.find((p) => p.id === reloadedConfig.active_profile_id) ??
+          remaining[0] ??
+          null;
+        if (!resolvedActive) {
+          return {
+            ...base,
+            active_profile_id: reloadedConfig.active_profile_id,
+            selected_version: reloadedConfig.selected_version,
+          };
+        }
+        return {
+          ...base,
+          active_profile_id: resolvedActive.id,
+          selected_version: resolvedActive.version_id,
+        };
+      });
+
+      if (wasActive) {
+        setProgress(null);
+        setJavaProgress(null);
+      }
+
+      setNotice({
+        type: "info",
+        message: `"${target.name}" profili ve izole klasörü silindi.`,
+      });
+    } catch (err) {
+      setNotice({
+        type: "error",
+        message:
+          typeof err === "string"
+            ? err
+            : "Profil silinirken bir hata oluştu.",
+      });
+    } finally {
+      setDeletingProfileId(null);
+    }
+  };
+
+  const handleOpenProfileDir = async (profileId: string) => {
+    if (openingDirProfileId) return;
+    setOpeningDirProfileId(profileId);
+    try {
+      await openProfileDir(profileId);
+    } catch (err) {
+      setNotice({
+        type: "error",
+        message:
+          typeof err === "string"
+            ? err
+            : "Profil klasörü dosya gezgininde açılamadı.",
+      });
+    } finally {
+      setOpeningDirProfileId(null);
+    }
+  };
+
+  const handleCheckForUpdates = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const result = await checkForUpdates();
+      setUpdateResult(result);
+    } catch (err) {
+      setUpdateResult({
+        current_version: "0.4.0",
+        latest_version: null,
+        update_available: false,
+        release_url: "https://github.com/Emresp/Kerno-Launcher/releases",
+        release_name: null,
+        status: "error",
+        message:
+          typeof err === "string"
+            ? err
+            : "Güncelleme denetlenirken beklenmeyen bir hata oluştu.",
+      });
+    } finally {
+      setCheckingUpdate(false);
+    }
   };
 
   const handleSaveSettings = async () => {
@@ -347,11 +665,29 @@ export default function App() {
     setNotice(null);
     try {
       await saveConfig(config);
-      await Promise.all([
+      const [, , loadedProfiles] = await Promise.all([
         refreshInstalledVersions(),
         refreshManagedRuntimes(),
-        runJavaCheck(config.selected_version, false),
+        refreshProfiles(),
       ]);
+      const matched =
+        loadedProfiles.find((p) => p.id === config.active_profile_id) ??
+        loadedProfiles[0] ??
+        null;
+      if (matched) {
+        setConfig((prev) =>
+          prev
+            ? {
+                ...prev,
+                active_profile_id: matched.id,
+                selected_version: matched.version_id,
+              }
+            : prev
+        );
+        await runJavaCheck(matched.version_id, false);
+      } else {
+        await runJavaCheck(selectedVersion, false);
+      }
       setNotice({
         type: "success",
         message: "Ayarlar başarıyla config.json dosyasına kaydedildi.",
@@ -452,7 +788,7 @@ export default function App() {
   };
 
   const handleVerifyOrInstall = async () => {
-    if (!config || !config.selected_version || busy) return;
+    if (!config || !selectedVersion || busy) return;
 
     const uErr = getUsernameError(config.username);
     if (uErr) {
@@ -468,7 +804,8 @@ export default function App() {
       return;
     }
 
-    const versionId = config.selected_version;
+    const versionId = selectedVersion;
+    const profileId = activeProfile?.id ?? config.active_profile_id;
     setInstalling(true);
     setJavaProgress(null);
     setNotice(null);
@@ -480,7 +817,11 @@ export default function App() {
     });
 
     try {
-      await saveConfig(config);
+      await saveConfig({
+        ...config,
+        active_profile_id: profileId,
+        selected_version: versionId,
+      });
       await installVersion(versionId);
       await refreshInstalledVersions();
       await runJavaCheck(versionId, false);
@@ -502,7 +843,7 @@ export default function App() {
   };
 
   const handleLaunch = async () => {
-    if (!config || !config.selected_version || busy) return;
+    if (!config || !selectedVersion || busy) return;
 
     const uErr = getUsernameError(config.username);
     if (uErr) {
@@ -527,7 +868,8 @@ export default function App() {
       return;
     }
 
-    const versionId = config.selected_version;
+    const versionId = selectedVersion;
+    const profileId = activeProfile?.id ?? config.active_profile_id;
     const needsDownload = !installedSet.has(versionId);
     setLaunching(true);
     setJavaProgress(null);
@@ -552,14 +894,18 @@ export default function App() {
     });
 
     try {
-      await saveConfig(config);
-      await launchGame(versionId);
+      await saveConfig({
+        ...config,
+        active_profile_id: profileId,
+        selected_version: versionId,
+      });
+      await launchGame(versionId, profileId);
       await refreshInstalledVersions();
       setGameRunning(true);
       setProgress(null);
       setNotice({
         type: "success",
-        message: `Minecraft ${versionId} başlatıldı. Canlı çıktı Konsol sekmesinden izlenebilir.`,
+        message: `Minecraft ${versionId} (${activeProfile?.name ?? "Varsayılan"}) başlatıldı. Canlı çıktı Konsol sekmesinden izlenebilir.`,
       });
     } catch (err) {
       setGameRunning(false);
@@ -592,36 +938,59 @@ export default function App() {
       <Sidebar
         activeTab={activeTab}
         gameRunning={gameRunning}
+        busy={busy}
+        profiles={profiles}
+        activeProfile={activeProfile}
         onSelectTab={setActiveTab}
+        onSelectProfile={handleSelectProfile}
       />
 
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden px-6 py-5">
         <div className="mx-auto flex h-full w-full max-w-3xl flex-col gap-4">
           {/* Üst Sekme Başlığı */}
-          <header className="flex shrink-0 items-center justify-between border-b border-zinc-800/80 pb-3">
-            <div>
+          <header className="flex shrink-0 items-center justify-between gap-3 border-b border-zinc-800/80 pb-3">
+            <div className="min-w-0">
               <h1 className="text-base font-semibold tracking-tight text-zinc-100">
                 {activeTab === "play"
                   ? "Oyna"
-                  : activeTab === "console"
-                    ? "Konsol"
-                    : "Ayarlar"}
+                  : activeTab === "profiles"
+                    ? "Profiller"
+                    : activeTab === "console"
+                      ? "Konsol"
+                      : "Ayarlar"}
               </h1>
               <p className="text-xs text-zinc-500">
                 {activeTab === "play"
-                  ? "Profilinizi ve Minecraft sürümünüzü seçip tek tıkla başlatın."
-                  : activeTab === "console"
-                    ? "Canlı JVM ve Minecraft çıktı akışı (en fazla 1.500 satır)."
-                    : "Bellek limiti, oyun klasörü ve yönetilen Java sürümleri."}
+                  ? "Kullanıcı adınızı belirleyin ve aktif profilinizi tek tıkla başlatın."
+                  : activeTab === "profiles"
+                    ? "İzole dünyalar ve ayarlar için profillerinizi yönetin."
+                    : activeTab === "console"
+                      ? "Canlı JVM ve Minecraft çıktı akışı (en fazla 1.500 satır)."
+                      : "Bellek limiti, oyun klasörü, yönetilen Java ve güncelleme kontrolü."}
               </p>
             </div>
 
             {config && activeTab === "play" && (
               <div className="hidden items-center gap-2 sm:flex">
                 <span className="rounded-md border border-zinc-800 bg-zinc-900/80 px-2.5 py-1 font-mono text-[11px] text-zinc-400">
-                  RAM: {(config.ram_mb / 1024).toFixed(1)} GB
+                  RAM: {(effectiveRamMb / 1024).toFixed(1)} GB
+                  {activeProfile?.memory_mb !== null &&
+                  activeProfile?.memory_mb !== undefined
+                    ? " • Profil"
+                    : ""}
                 </span>
               </div>
+            )}
+
+            {config && activeTab === "profiles" && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={openCreateProfileModal}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <span>+ Yeni Profil</span>
+              </button>
             )}
           </header>
 
@@ -655,7 +1024,7 @@ export default function App() {
             </div>
           ) : activeTab === "play" ? (
             <div className="flex min-h-0 flex-1 flex-col justify-between gap-4">
-              {/* Profil + Sürüm + Proaktif Java Kartı */}
+              {/* Sadeleştirilmiş Oyna Kartı: Kullanıcı Adı + Aktif Kurulum Özeti + Proaktif Java */}
               <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
                 {/* Kullanıcı Adı */}
                 <div className="space-y-1.5">
@@ -695,16 +1064,40 @@ export default function App() {
                   />
                 </div>
 
-                {/* Aranabilir Sürüm Seçici */}
-                <VersionSelect
-                  versions={versions}
-                  installedVersions={installedVersions}
-                  selectedVersion={config.selected_version}
-                  loading={loadingVersions}
-                  disabled={busy}
-                  onChange={handleVersionChange}
-                  onRefresh={handleFetchVersions}
-                />
+                {/* Aktif Kurulum Özeti (Salt Okunur Tek Satır) */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-950/70 px-3.5 py-2.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
+                    <span className="truncate font-medium text-zinc-100">
+                      {activeProfile ? activeProfile.name : "Varsayılan"}
+                    </span>
+                    <span className="text-zinc-600" aria-hidden="true">
+                      •
+                    </span>
+                    <span className="font-mono text-zinc-300">
+                      {selectedVersion
+                        ? `Minecraft ${selectedVersion}`
+                        : "Sürüm seçilmedi"}
+                    </span>
+                    {selectedVersion &&
+                      (isSelectedInstalled ? (
+                        <span className="rounded-full border border-emerald-800/70 bg-emerald-950/60 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                          Kurulu
+                        </span>
+                      ) : (
+                        <span className="rounded-full border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-400">
+                          Kurulu Değil
+                        </span>
+                      ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("profiles")}
+                    className="shrink-0 text-[11px] font-medium text-zinc-400 transition hover:text-emerald-300"
+                  >
+                    Profilleri Yönet
+                  </button>
+                </div>
 
                 {/* Proaktif Java Durum Satırı */}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3.5">
@@ -742,13 +1135,14 @@ export default function App() {
                 <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
                   <div className="min-w-0">
                     <p className="truncate text-xs font-medium text-zinc-200">
+                      {activeProfile ? `${activeProfile.name} • ` : ""}
                       {selectedVersion
                         ? `Minecraft ${selectedVersion}`
                         : "Sürüm seçilmedi"}
                     </p>
                     <p className="text-[11px] text-zinc-500">
                       {!selectedVersion
-                        ? "Başlatmak için yukarıdan bir sürüm seçin."
+                        ? "Başlatmak için Profiller sekmesinden bu profile bir sürüm seçin."
                         : isSelectedInstalled
                           ? "Yerel dosyalar mevcut — çevrimdışı başlatılmaya hazır."
                           : "Sürüm kurulu değil — tek tıkla indirilip başlatılacak."}
@@ -763,7 +1157,7 @@ export default function App() {
                         busy ||
                         !usernameValid ||
                         !gameDirValid ||
-                        !config.selected_version
+                        !selectedVersion
                       }
                       title="Sürüm dosyalarını SHA-1 ile yeniden doğrula ve eksikleri onar"
                       className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-800/90 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
@@ -791,7 +1185,7 @@ export default function App() {
                         busy ||
                         !usernameValid ||
                         !gameDirValid ||
-                        !config.selected_version
+                        !selectedVersion
                       }
                       className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
                     >
@@ -826,6 +1220,20 @@ export default function App() {
                 </section>
               </div>
             </div>
+          ) : activeTab === "profiles" ? (
+            <ProfilesView
+              profiles={profiles}
+              activeProfileId={activeProfile?.id ?? config.active_profile_id}
+              installedVersions={installedVersions}
+              busy={busy}
+              gameRunning={gameRunning}
+              deletingProfileId={deletingProfileId}
+              openingDirProfileId={openingDirProfileId}
+              onSelectProfile={handleSelectProfile}
+              onEditProfile={openEditProfileModal}
+              onOpenProfileDir={handleOpenProfileDir}
+              onDeleteProfile={handleDeleteProfile}
+            />
           ) : activeTab === "console" ? (
             /* Konsol sekmesi aktif değilken LogViewer DOM'a hiç render edilmez */
             <LogViewer
@@ -845,6 +1253,7 @@ export default function App() {
           ) : (
             <SettingsView
               config={config}
+              activeProfile={activeProfile}
               busy={busy}
               saving={saving}
               gameRunning={gameRunning}
@@ -852,14 +1261,38 @@ export default function App() {
               managedRuntimes={managedRuntimes}
               loadingRuntimes={loadingRuntimes}
               deletingRuntime={deletingRuntime}
+              checkingUpdate={checkingUpdate}
+              updateResult={updateResult}
               onChangeConfig={setConfig}
               onSave={handleSaveSettings}
               onOpenGameDir={handleOpenGameDir}
               onDeleteRuntime={handleDeleteManagedRuntime}
+              onCheckForUpdates={handleCheckForUpdates}
             />
           )}
         </div>
       </main>
+
+      {/* Profil Oluşturma / Düzenleme Penceresi (Tek Aranabilir Sürüm Seçici) */}
+      {config && (
+        <ProfileModal
+          open={profileModalOpen}
+          mode={profileModalMode}
+          initialProfile={profileModalMode === "edit" ? editingProfile : null}
+          defaultVersionId={selectedVersion}
+          defaultRamMb={config.ram_mb}
+          versions={versions}
+          installedVersions={installedVersions}
+          loadingVersions={loadingVersions}
+          submitting={savingProfile}
+          onRefreshVersions={() => void handleFetchVersions()}
+          onSubmit={handleProfileModalSubmit}
+          onCancel={() => {
+            setProfileModalOpen(false);
+            setEditingProfile(null);
+          }}
+        />
+      )}
 
       {/* Resmi Mojang Java Kurulum Onay Penceresi */}
       {selectedVersion && javaStatus && (

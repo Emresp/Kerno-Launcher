@@ -8,6 +8,10 @@ dist/
 dist-ssr/
 *.local
 
+# Release çıktıları
+release-artifacts/
+SHA256SUMS.txt
+
 # Oyun / Test verileri
 mc_data/
 instances/

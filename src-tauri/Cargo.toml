@@ -1,6 +1,6 @@
 [package]
 name = "kerno"
-version = "0.3.0"
+version = "0.4.0"
 description = "Kerno Minecraft Launcher"
 edition = "2021"
 

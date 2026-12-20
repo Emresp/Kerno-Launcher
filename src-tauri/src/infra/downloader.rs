@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::error::KernoError;
-use crate::models::ProgressEvent;
+use crate::models::{ProgressEvent, UpdateCheckResult};
 
 /// Aynı anda çalıştırılacak en fazla paralel indirme sayısı (PLAN.md: 8-16, Faz 2: 8-12).
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 10;
@@ -33,6 +33,14 @@ pub const ALLOWED_MOJANG_HOSTS: &[&str] = &[
     "libraries.minecraft.net",
     "resources.download.minecraft.net",
 ];
+
+/// PLAN.md Bölüm 2 (v0.4.0): Yalnızca kullanıcının manuel "Güncelleme Denetle" butonuna
+/// tıklamasıyla tetiklenen GitHub Releases API istisnası (oyun/Java indirme beyaz listesinden ayrıdır).
+pub const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/Emresp/Kerno-Launcher/releases/latest";
+
+pub const GITHUB_RELEASES_PAGE_URL: &str =
+    "https://github.com/Emresp/Kerno-Launcher/releases";
 
 #[derive(Debug, Clone)]
 pub struct DownloadTask {
@@ -540,6 +548,311 @@ where
     Ok(())
 }
 
+/// Yalnızca resmi Kerno GitHub Releases API uç noktasına HTTPS erişimini doğrular.
+pub fn validate_github_update_url(raw_url: &str) -> Result<(), KernoError> {
+    let parsed = reqwest::Url::parse(raw_url)
+        .map_err(|_| KernoError::DisallowedHost(raw_url.to_string()))?;
+
+    if parsed.scheme() != "https" {
+        return Err(KernoError::DisallowedHost(raw_url.to_string()));
+    }
+
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| KernoError::DisallowedHost(raw_url.to_string()))?;
+
+    if !host.eq_ignore_ascii_case("api.github.com")
+        || parsed.path() != "/repos/Emresp/Kerno-Launcher/releases/latest"
+    {
+        return Err(KernoError::DisallowedHost(raw_url.to_string()));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub prerelease: Option<String>,
+}
+
+/// `v0.4.0`, `0.4.0`, `0.5.0-beta.1` gibi SemVer dizelerini ayrıştırır.
+pub fn parse_semver(raw: &str) -> Option<SemVer> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+
+    // `+build` meta verisini karşılaştırmadan hariç tut
+    let without_build = stripped.split('+').next().unwrap_or(stripped);
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) if !pre.trim().is_empty() => (c, Some(pre.trim().to_string())),
+        Some(_) => return None,
+        None => (without_build, None),
+    };
+
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (Some(ap), Some(bp)) => {
+                let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => ap.cmp(bp),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return Ordering::Equal,
+        }
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+
+        let core_ord = (self.major, self.minor, self.patch).cmp(&(
+            other.major,
+            other.minor,
+            other.patch,
+        ));
+        if core_ord != Ordering::Equal {
+            return core_ord;
+        }
+
+        match (&self.prerelease, &other.prerelease) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(a), Some(b)) => compare_prerelease(a, b),
+        }
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// `latest` sürümünün `current` sürümünden daha yeni olup olmadığını SemVer 2.0.0 kurallarıyla döner.
+pub fn is_newer_semver(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GitHubLatestRelease {
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+}
+
+fn sanitize_release_url(raw: Option<String>) -> String {
+    match raw {
+        Some(url) if url.starts_with("https://github.com/Emresp/Kerno-Launcher/") => url,
+        _ => GITHUB_RELEASES_PAGE_URL.to_string(),
+    }
+}
+
+/// Yalnızca kullanıcı manuel olarak "Güncelleme Denetle" butonuna bastığında çalışır.
+/// `404` veya ağ hatalarında çökmeden sade Türkçe bilgi döner.
+pub async fn check_for_updates() -> UpdateCheckResult {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    if let Err(err) = validate_github_update_url(GITHUB_LATEST_RELEASE_URL) {
+        return UpdateCheckResult {
+            current_version: current,
+            latest_version: None,
+            update_available: false,
+            release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+            release_name: None,
+            status: "error".to_string(),
+            message: err.to_string(),
+        };
+    }
+
+    let client = match build_http_client() {
+        Ok(c) => c,
+        Err(_) => {
+            return UpdateCheckResult {
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+                release_name: None,
+                status: "error".to_string(),
+                message: "Güncelleme istemcisi başlatılamadı.".to_string(),
+            };
+        }
+    };
+
+    check_for_updates_from_url(&client, GITHUB_LATEST_RELEASE_URL, &current).await
+}
+
+async fn check_for_updates_from_url(
+    client: &reqwest::Client,
+    url: &str,
+    current_version: &str,
+) -> UpdateCheckResult {
+    let current = current_version.trim().trim_start_matches(['v', 'V']).to_string();
+    let response = match client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            let message = if err.is_timeout() {
+                "Güncelleme kontrolü zaman aşımına uğradı. İnternet bağlantınızı kontrol edin."
+            } else {
+                "GitHub sunucusuna ulaşılamadı. İnternet bağlantınız kapalı olabilir."
+            };
+            return UpdateCheckResult {
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+                release_name: None,
+                status: "error".to_string(),
+                message: message.to_string(),
+            };
+        }
+    };
+
+    let status_code = response.status().as_u16();
+    if status_code == 404 {
+        return UpdateCheckResult {
+            current_version: current,
+            latest_version: None,
+            update_available: false,
+            release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+            release_name: None,
+            status: "not_found".to_string(),
+            message: "Henüz yayınlanmış bir GitHub sürümü bulunamadı (HTTP 404).".to_string(),
+        };
+    }
+
+    if status_code == 403 || status_code == 429 {
+        return UpdateCheckResult {
+            current_version: current,
+            latest_version: None,
+            update_available: false,
+            release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+            release_name: None,
+            status: "error".to_string(),
+            message: "GitHub API istek sınırına ulaşıldı. Lütfen birkaç dakika sonra tekrar deneyin."
+                .to_string(),
+        };
+    }
+
+    if !response.status().is_success() {
+        return UpdateCheckResult {
+            current_version: current,
+            latest_version: None,
+            update_available: false,
+            release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+            release_name: None,
+            status: "error".to_string(),
+            message: format!(
+                "Güncelleme sunucusu beklenmeyen bir yanıt döndürdü (HTTP {status_code})."
+            ),
+        };
+    }
+
+    let release = match response.json::<GitHubLatestRelease>().await {
+        Ok(r) => r,
+        Err(_) => {
+            return UpdateCheckResult {
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+                release_name: None,
+                status: "error".to_string(),
+                message: "GitHub sürüm bilgisi ayrıştırılamadı.".to_string(),
+            };
+        }
+    };
+
+    let normalized_latest = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let release_url = sanitize_release_url(release.html_url);
+
+    if parse_semver(&normalized_latest).is_none() {
+        return UpdateCheckResult {
+            current_version: current,
+            latest_version: Some(normalized_latest),
+            update_available: false,
+            release_url: Some(release_url),
+            release_name: release.name,
+            status: "error".to_string(),
+            message: "GitHub üzerindeki sürüm etiketi geçerli bir SemVer biçiminde değil."
+                .to_string(),
+        };
+    }
+
+    if is_newer_semver(&current, &normalized_latest) {
+        UpdateCheckResult {
+            current_version: current.clone(),
+            latest_version: Some(normalized_latest.clone()),
+            update_available: true,
+            release_url: Some(release_url),
+            release_name: release.name,
+            status: "update_available".to_string(),
+            message: format!(
+                "Yeni sürüm mevcut: v{normalized_latest} (mevcut: v{current}). GitHub Releases sayfasından indirebilirsiniz."
+            ),
+        }
+    } else {
+        UpdateCheckResult {
+            current_version: current.clone(),
+            latest_version: Some(normalized_latest),
+            update_available: false,
+            release_url: Some(release_url),
+            release_name: release.name,
+            status: "up_to_date".to_string(),
+            message: format!("Kerno güncel (v{current})."),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,5 +1055,88 @@ mod tests {
         // İzin verilmeyen alan adı ve şifresiz HTTP reddedilmeli
         assert!(validate_mojang_url("https://example.com/evil.jar").is_err());
         assert!(validate_mojang_url("http://piston-data.mojang.com/file.jar").is_err());
+        // GitHub güncelleme istisnası oyun/Java indirme beyaz listesini asla gevşetmemeli
+        assert!(validate_mojang_url(GITHUB_LATEST_RELEASE_URL).is_err());
+    }
+
+    #[test]
+    fn github_update_url_allowlist_permits_only_official_kerno_endpoint() {
+        assert!(validate_github_update_url(GITHUB_LATEST_RELEASE_URL).is_ok());
+        assert!(validate_github_update_url("http://api.github.com/repos/Emresp/Kerno-Launcher/releases/latest").is_err());
+        assert!(validate_github_update_url("https://api.github.com/repos/other/repo/releases/latest").is_err());
+        assert!(validate_github_update_url("https://evil.example/repos/Emresp/Kerno-Launcher/releases/latest").is_err());
+    }
+
+    #[test]
+    fn semver_parsing_and_update_comparison_handles_stable_and_prerelease() {
+        assert!(is_newer_semver("0.4.0", "0.4.1"));
+        assert!(is_newer_semver("0.4.0", "v0.5.0"));
+        assert!(is_newer_semver("0.4.0", "0.10.0"));
+        assert!(is_newer_semver("0.4.0", "1.0.0"));
+        assert!(is_newer_semver("0.5.0-beta.1", "0.5.0"));
+        assert!(is_newer_semver("0.5.0-beta.1", "0.5.0-beta.2"));
+
+        assert!(!is_newer_semver("0.4.0", "v0.4.0"));
+        assert!(!is_newer_semver("0.4.0", "0.3.9"));
+        assert!(!is_newer_semver("0.5.0", "0.5.0-rc.1"));
+        assert!(!is_newer_semver("0.4.0", "not-a-version"));
+        assert!(parse_semver("1.2").is_none());
+    }
+
+    async fn spawn_mock_status_server(
+        status_line: &'static str,
+        body: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        (format!("http://{addr}/releases/latest"), handle)
+    }
+
+    #[tokio::test]
+    async fn update_check_detects_newer_release_and_handles_404_gracefully() {
+        let client = build_http_client().expect("http client");
+
+        // 1. Yeni sürüm yanıtı (200 OK)
+        let body_new = br#"{"tag_name":"v0.5.0","name":"Kerno v0.5.0","html_url":"https://github.com/Emresp/Kerno-Launcher/releases/tag/v0.5.0"}"#.to_vec();
+        let (url_new, h1) = spawn_mock_status_server("200 OK", body_new).await;
+        let res_new = check_for_updates_from_url(&client, &url_new, "0.4.0").await;
+        assert!(res_new.update_available);
+        assert_eq!(res_new.status, "update_available");
+        assert_eq!(res_new.latest_version.as_deref(), Some("0.5.0"));
+        let _ = h1.await;
+
+        // 2. Güncel sürüm yanıtı (200 OK)
+        let body_same = br#"{"tag_name":"v0.4.0","name":"Kerno v0.4.0"}"#.to_vec();
+        let (url_same, h2) = spawn_mock_status_server("200 OK", body_same).await;
+        let res_same = check_for_updates_from_url(&client, &url_same, "0.4.0").await;
+        assert!(!res_same.update_available);
+        assert_eq!(res_same.status, "up_to_date");
+        let _ = h2.await;
+
+        // 3. Yayınlanmış sürüm yok (404 Not Found)
+        let (url_404, h3) =
+            spawn_mock_status_server("404 Not Found", br#"{"message":"Not Found"}"#.to_vec()).await;
+        let res_404 = check_for_updates_from_url(&client, &url_404, "0.4.0").await;
+        assert!(!res_404.update_available);
+        assert_eq!(res_404.status, "not_found");
+        assert!(res_404.message.contains("404"));
+        let _ = h3.await;
     }
 }

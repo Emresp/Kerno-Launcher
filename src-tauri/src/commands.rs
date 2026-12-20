@@ -1,11 +1,14 @@
-//! Frontend'e açılan Tauri IPC komutları (PLAN.md Bölüm 4 sözleşmesi + v0.2.0 / v0.3.0 eklemeleri).
+//! Frontend'e açılan Tauri IPC komutları (PLAN.md Bölüm 4 sözleşmesi + v0.2.0 / v0.3.0 / v0.4.0).
 
 use tauri::{AppHandle, Emitter, State};
 
 use crate::core::launcher::LauncherCacheState;
 use crate::core::{config, launcher};
-use crate::infra::{java, mojang};
-use crate::models::{Config, JavaVersionStatus, ManagedRuntimeInfo, VersionSummary};
+use crate::infra::{downloader, java, mojang};
+use crate::models::{
+    Config, CreateProfileInput, JavaVersionStatus, ManagedRuntimeInfo, Profile, UpdateCheckResult,
+    UpdateProfileInput, VersionSummary,
+};
 
 #[tauri::command]
 pub fn load_config() -> Config {
@@ -84,6 +87,36 @@ pub async fn delete_managed_runtime(
 }
 
 #[tauri::command]
+pub fn list_profiles() -> Result<Vec<Profile>, String> {
+    launcher::list_profiles().map_err(String::from)
+}
+
+#[tauri::command]
+pub fn create_profile(input: CreateProfileInput) -> Result<Profile, String> {
+    launcher::create_profile(&input).map_err(String::from)
+}
+
+#[tauri::command]
+pub fn update_profile(input: UpdateProfileInput) -> Result<Profile, String> {
+    launcher::update_profile(&input).map_err(String::from)
+}
+
+#[tauri::command]
+pub fn delete_profile(profile_id: String) -> Result<(), String> {
+    launcher::delete_profile(&profile_id).map_err(String::from)
+}
+
+#[tauri::command]
+pub fn open_profile_dir(profile_id: String) -> Result<(), String> {
+    launcher::open_profile_dir(&profile_id).map_err(String::from)
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    Ok(downloader::check_for_updates().await)
+}
+
+#[tauri::command]
 pub fn open_game_dir() -> Result<(), String> {
     launcher::open_game_dir().map_err(String::from)
 }
@@ -102,6 +135,7 @@ pub async fn launch_game(
     app: AppHandle,
     state: State<'_, LauncherCacheState>,
     version_id: String,
+    profile_id: Option<String>,
 ) -> Result<(), String> {
     let progress_app = app.clone();
     let log_app = app.clone();
@@ -110,6 +144,7 @@ pub async fn launch_game(
     launcher::launch_game(
         &state,
         &version_id,
+        profile_id.as_deref(),
         move |progress| {
             let _ = progress_app.emit("download-progress", &progress);
         },

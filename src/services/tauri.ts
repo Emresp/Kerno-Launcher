@@ -1,15 +1,19 @@
-// Tauri IPC invoke ve event dinleyicileri (PLAN.md Bölüm 4 sözleşmesi + v0.2.0 / v0.3.0 eklemeleri).
+// Tauri IPC invoke ve event dinleyicileri (PLAN.md Bölüm 4 sözleşmesi + v0.2.0 / v0.3.0 / v0.4.0).
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   Config,
+  CreateProfileInput,
   GameExitEvent,
   GameLogEvent,
   JavaRuntimeProgressEvent,
   JavaVersionStatus,
   ManagedRuntimeInfo,
+  Profile,
   ProgressEvent,
+  UpdateCheckResult,
+  UpdateProfileInput,
   VersionSummary,
 } from "../types";
 
@@ -61,12 +65,46 @@ export async function openGameDir(): Promise<void> {
   return invoke<void>("open_game_dir");
 }
 
+export async function listProfiles(): Promise<Profile[]> {
+  return invoke<Profile[]>("list_profiles");
+}
+
+export async function createProfile(
+  input: CreateProfileInput
+): Promise<Profile> {
+  return invoke<Profile>("create_profile", { input });
+}
+
+export async function updateProfile(
+  input: UpdateProfileInput
+): Promise<Profile> {
+  return invoke<Profile>("update_profile", { input });
+}
+
+export async function deleteProfile(profileId: string): Promise<void> {
+  return invoke<void>("delete_profile", { profileId });
+}
+
+export async function openProfileDir(profileId: string): Promise<void> {
+  return invoke<void>("open_profile_dir", { profileId });
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("check_for_updates");
+}
+
 export async function installVersion(versionId: string): Promise<void> {
   return invoke<void>("install_version", { versionId });
 }
 
-export async function launchGame(versionId: string): Promise<void> {
-  return invoke<void>("launch_game", { versionId });
+export async function launchGame(
+  versionId: string,
+  profileId?: string
+): Promise<void> {
+  return invoke<void>("launch_game", {
+    versionId,
+    profileId: profileId ?? null,
+  });
 }
 
 export async function onDownloadProgress(

@@ -21,6 +21,12 @@ pub fn run() {
             commands::list_managed_runtimes,
             commands::delete_managed_runtime,
             commands::open_game_dir,
+            commands::list_profiles,
+            commands::create_profile,
+            commands::update_profile,
+            commands::delete_profile,
+            commands::open_profile_dir,
+            commands::check_for_updates,
             commands::install_version,
             commands::launch_game,
         ])

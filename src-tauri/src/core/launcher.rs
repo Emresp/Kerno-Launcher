@@ -23,8 +23,8 @@ use crate::infra::mojang::{
 };
 use crate::infra::process::{extract_natives_from_jars, spawn_minecraft_process, LaunchParams};
 use crate::models::{
-    GameExitEvent, GameLogEvent, JavaRuntimeProgressEvent, JavaVersionStatus, ManagedRuntimeInfo,
-    ProgressEvent, VersionSummary,
+    CreateProfileInput, GameExitEvent, GameLogEvent, JavaRuntimeProgressEvent, JavaVersionStatus,
+    ManagedRuntimeInfo, Profile, ProgressEvent, UpdateProfileInput, VersionSummary,
 };
 
 /// Düşük bellekli uygulama önbelleği:
@@ -566,6 +566,36 @@ pub async fn delete_managed_runtime(
     Ok(())
 }
 
+fn open_directory_in_file_manager(dir: &Path) -> Result<(), KernoError> {
+    std::fs::create_dir_all(dir).map_err(|e| KernoError::Io(e.to_string()))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| KernoError::Io(format!("Dosya gezgini açılamadı: {e}")))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| KernoError::Io(format!("Klasör açılamadı: {e}")))?;
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| KernoError::Io(format!("Klasör açılamadı: {e}")))?;
+    }
+
+    Ok(())
+}
+
 /// `config.json` içindeki `game_dir` klasörünü (yoksa oluşturarak) sistem dosya gezgininde açar.
 pub fn open_game_dir() -> Result<(), KernoError> {
     let cfg = config::load_config();
@@ -574,33 +604,281 @@ pub fn open_game_dir() -> Result<(), KernoError> {
     }
 
     let game_dir = config::resolve_game_dir(&cfg.game_dir);
-    std::fs::create_dir_all(&game_dir).map_err(|e| KernoError::Io(e.to_string()))?;
+    open_directory_in_file_manager(&game_dir)
+}
 
-    #[cfg(target_os = "windows")]
-    {
-        Command::new("explorer")
-            .arg(&game_dir)
-            .spawn()
-            .map_err(|e| KernoError::Io(format!("Dosya gezgini açılamadı: {e}")))?;
+fn validate_profile_name(raw_name: &str) -> Result<String, KernoError> {
+    let trimmed = raw_name.trim();
+    let char_count = trimmed.chars().count();
+    if char_count == 0 || char_count > config::MAX_PROFILE_NAME_LEN {
+        return Err(KernoError::InvalidProfileName);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_optional_profile_version(
+    version_id: &Option<String>,
+) -> Result<Option<String>, KernoError> {
+    match version_id {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(validate_version_id(trimmed)?.to_string()))
+            }
+        }
+    }
+}
+
+fn validate_optional_memory_mb(memory_mb: Option<u32>) -> Result<Option<u32>, KernoError> {
+    if let Some(mb) = memory_mb {
+        if !(config::MIN_RAM_MB..=config::MAX_RAM_MB).contains(&mb) {
+            return Err(KernoError::InvalidRam(mb));
+        }
+    }
+    Ok(memory_mb)
+}
+
+/// `game_dir/instances/<profile_id>` yolunu sıkı yol güvenliği doğrulamasıyla döner.
+pub fn profile_dir_in_dir(game_dir: &Path, profile_id: &str) -> Result<PathBuf, KernoError> {
+    let valid_id = config::validate_profile_id(profile_id)?;
+    let instances_root = game_dir.join("instances");
+    let target = safe_join_relative(game_dir, &format!("instances/{valid_id}"))?;
+    if target.parent() != Some(instances_root.as_path()) {
+        return Err(KernoError::InvalidProfileId(profile_id.to_string()));
+    }
+    Ok(target)
+}
+
+fn read_profile_from_dir(profile_dir: &Path, expected_id: &str) -> Option<Profile> {
+    let profile_path = profile_dir.join("profile.json");
+    let raw = std::fs::read_to_string(&profile_path).ok()?;
+    let mut profile = serde_json::from_str::<Profile>(&raw).ok()?;
+    if profile.id != expected_id {
+        profile.id = expected_id.to_string();
+    }
+    if profile.name.trim().is_empty() {
+        return None;
+    }
+    Some(profile)
+}
+
+/// `game_dir/instances/` altındaki tüm geçerli profilleri listeler.
+/// Hiç profil yoksa `cfg` verilerini koruyarak `"Varsayılan"` profilini otomatik oluşturur.
+pub fn list_profiles_in_dir(
+    game_dir: &Path,
+    cfg: &crate::models::Config,
+) -> Result<Vec<Profile>, KernoError> {
+    config::ensure_default_profile_for_config(game_dir, cfg)?;
+
+    let instances_dir = game_dir.join("instances");
+    let entries = std::fs::read_dir(&instances_dir)
+        .map_err(|e| KernoError::Io(format!("{}: {e}", instances_dir.display())))?;
+
+    let mut profiles = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name_os) = path.file_name() else {
+            continue;
+        };
+        let folder_name = name_os.to_string_lossy();
+        let Ok(valid_id) = config::validate_profile_id(&folder_name) else {
+            continue;
+        };
+        if let Some(profile) = read_profile_from_dir(&path, valid_id) {
+            profiles.push(profile);
+        }
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .arg(&game_dir)
-            .spawn()
-            .map_err(|e| KernoError::Io(format!("Klasör açılamadı: {e}")))?;
+    profiles.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    Ok(profiles)
+}
+
+/// `config.json` içindeki `game_dir` altındaki profilleri listeler ve `active_profile_id` tutarlılığını korur.
+pub fn list_profiles() -> Result<Vec<Profile>, KernoError> {
+    let mut cfg = config::load_config();
+    let game_dir = config::resolve_game_dir(&cfg.game_dir);
+    let profiles = list_profiles_in_dir(&game_dir, &cfg)?;
+
+    if !profiles.iter().any(|p| p.id == cfg.active_profile_id) {
+        if let Some(first) = profiles.first() {
+            cfg.active_profile_id = first.id.clone();
+            if cfg.selected_version.is_none() {
+                cfg.selected_version = first.version_id.clone();
+            }
+            let _ = config::save_config(&cfg);
+        }
     }
 
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        Command::new("xdg-open")
-            .arg(&game_dir)
-            .spawn()
-            .map_err(|e| KernoError::Io(format!("Klasör açılamadı: {e}")))?;
+    Ok(profiles)
+}
+
+/// `game_dir/instances/<slug>/profile.json` altında yeni bir izole profil oluşturur.
+pub fn create_profile_in_dir(
+    game_dir: &Path,
+    input: &CreateProfileInput,
+) -> Result<Profile, KernoError> {
+    let name = validate_profile_name(&input.name)?;
+    let version_id = validate_optional_profile_version(&input.version_id)?;
+    let memory_mb = validate_optional_memory_mb(input.memory_mb)?;
+
+    let base_slug = config::slugify_profile_name(&name);
+    let instances_dir = game_dir.join("instances");
+    std::fs::create_dir_all(&instances_dir)
+        .map_err(|e| KernoError::Io(format!("{}: {e}", instances_dir.display())))?;
+
+    let mut chosen_id = base_slug.clone();
+    let mut suffix = 2u32;
+    while instances_dir.join(&chosen_id).exists() {
+        chosen_id = format!("{base_slug}-{suffix}");
+        suffix += 1;
+        if suffix > 9_999 {
+            return Err(KernoError::Io(
+                "Benzersiz profil klasörü adı üretilemedi.".to_string(),
+            ));
+        }
+    }
+
+    let profile_dir = profile_dir_in_dir(game_dir, &chosen_id)?;
+    let profile = Profile {
+        id: chosen_id,
+        name,
+        version_id,
+        memory_mb,
+        created_at: config::now_unix_secs(),
+    };
+
+    config::write_profile_json_atomic(&profile_dir.join("profile.json"), &profile)?;
+    Ok(profile)
+}
+
+pub fn create_profile(input: &CreateProfileInput) -> Result<Profile, KernoError> {
+    let cfg = config::load_config();
+    let game_dir = config::resolve_game_dir(&cfg.game_dir);
+    config::ensure_default_profile_for_config(&game_dir, &cfg)?;
+    create_profile_in_dir(&game_dir, input)
+}
+
+/// Mevcut profilin adını, sürümünü veya RAM limitini günceller.
+pub fn update_profile_in_dir(
+    game_dir: &Path,
+    input: &UpdateProfileInput,
+) -> Result<Profile, KernoError> {
+    let valid_id = config::validate_profile_id(&input.id)?;
+    let profile_dir = profile_dir_in_dir(game_dir, valid_id)?;
+    let profile_path = profile_dir.join("profile.json");
+
+    let existing = read_profile_from_dir(&profile_dir, valid_id)
+        .ok_or_else(|| KernoError::ProfileNotFound(valid_id.to_string()))?;
+
+    let name = validate_profile_name(&input.name)?;
+    let version_id = validate_optional_profile_version(&input.version_id)?;
+    let memory_mb = validate_optional_memory_mb(input.memory_mb)?;
+
+    let updated = Profile {
+        id: existing.id,
+        name,
+        version_id,
+        memory_mb,
+        created_at: existing.created_at,
+    };
+
+    config::write_profile_json_atomic(&profile_path, &updated)?;
+    Ok(updated)
+}
+
+pub fn update_profile(input: &UpdateProfileInput) -> Result<Profile, KernoError> {
+    let mut cfg = config::load_config();
+    let game_dir = config::resolve_game_dir(&cfg.game_dir);
+    let updated = update_profile_in_dir(&game_dir, input)?;
+
+    if cfg.active_profile_id == updated.id && cfg.selected_version != updated.version_id {
+        cfg.selected_version = updated.version_id.clone();
+        let _ = config::save_config(&cfg);
+    }
+
+    Ok(updated)
+}
+
+/// `game_dir/instances/<profile_id>` klasörünü son profil koruması ve sıkı üst dizin doğrulamasıyla siler.
+pub fn delete_profile_in_dir(
+    game_dir: &Path,
+    cfg: &crate::models::Config,
+    profile_id: &str,
+) -> Result<Vec<Profile>, KernoError> {
+    let valid_id = config::validate_profile_id(profile_id)?;
+    let profiles = list_profiles_in_dir(game_dir, cfg)?;
+
+    if !profiles.iter().any(|p| p.id == valid_id) {
+        return Err(KernoError::ProfileNotFound(valid_id.to_string()));
+    }
+    if profiles.len() <= 1 {
+        return Err(KernoError::CannotDeleteLastProfile);
+    }
+
+    let instances_root = game_dir.join("instances");
+    let target_dir = profile_dir_in_dir(game_dir, valid_id)?;
+    if !target_dir.is_dir() {
+        return Err(KernoError::ProfileNotFound(valid_id.to_string()));
+    }
+
+    let canonical_root = std::fs::canonicalize(&instances_root)
+        .map_err(|e| KernoError::Io(format!("{}: {e}", instances_root.display())))?;
+    let canonical_target = std::fs::canonicalize(&target_dir)
+        .map_err(|e| KernoError::Io(format!("{}: {e}", target_dir.display())))?;
+
+    if canonical_target.parent() != Some(canonical_root.as_path()) {
+        return Err(KernoError::InvalidProfileId(profile_id.to_string()));
+    }
+
+    std::fs::remove_dir_all(&canonical_target)
+        .map_err(|e| KernoError::Io(format!("{}: {e}", canonical_target.display())))?;
+
+    let remaining: Vec<Profile> = profiles
+        .into_iter()
+        .filter(|p| p.id != valid_id)
+        .collect();
+    Ok(remaining)
+}
+
+pub fn delete_profile(profile_id: &str) -> Result<(), KernoError> {
+    if GAME_RUNNING.load(Ordering::SeqCst) {
+        return Err(KernoError::CannotDeleteProfileWhileGameRunning);
+    }
+
+    let mut cfg = config::load_config();
+    let game_dir = config::resolve_game_dir(&cfg.game_dir);
+    let remaining = delete_profile_in_dir(&game_dir, &cfg, profile_id)?;
+
+    if cfg.active_profile_id == profile_id {
+        if let Some(next_active) = remaining.first() {
+            cfg.active_profile_id = next_active.id.clone();
+            cfg.selected_version = next_active.version_id.clone();
+            config::save_config(&cfg)?;
+        }
     }
 
     Ok(())
+}
+
+/// Seçili profilin izole klasörünü (`mc_data/instances/<profile_id>/`) dosya gezgininde açar.
+pub fn open_profile_dir(profile_id: &str) -> Result<(), KernoError> {
+    let valid_id = config::validate_profile_id(profile_id)?;
+    let cfg = config::load_config();
+    if cfg.game_dir.trim().is_empty() {
+        return Err(KernoError::InvalidGameDir);
+    }
+    let game_dir = config::resolve_game_dir(&cfg.game_dir);
+    let profile_dir = profile_dir_in_dir(&game_dir, valid_id)?;
+    if !profile_dir.join("profile.json").is_file() {
+        return Err(KernoError::ProfileNotFound(valid_id.to_string()));
+    }
+    open_directory_in_file_manager(&profile_dir)
 }
 
 /// Seçilen Minecraft sürümünün manifest, istemci `.jar`, kütüphane, native `.jar` ve asset dosyalarını
@@ -740,11 +1018,13 @@ async fn is_version_locally_ready(game_dir: &Path, version_id: &str) -> bool {
 }
 
 /// Eksik dosya varsa önce kurulumu tamamlar; ardından öncelikli Java kontrolü (Sistem -> Kerno),
-/// native `.dll` çıkarma, Offline UUID v3 üretimi ve canlı log akışıyla Minecraft sürecini güvenli şekilde başlatır.
+/// native `.dll` çıkarma, Offline UUID v3 üretimi, izole profil `--gameDir` yönlendirmesi ve canlı log akışıyla
+/// Minecraft sürecini güvenli şekilde başlatır.
 /// Uygun Java yoksa sessizce Java indirmez; açık Türkçe hata döner.
 pub async fn launch_game<FProgress, FLog, FExit>(
     cache: &LauncherCacheState,
     version_id: &str,
+    profile_id: Option<&str>,
     on_progress: FProgress,
     on_log: FLog,
     on_exit: FExit,
@@ -757,25 +1037,53 @@ where
     let game_guard = GameRunGuard::acquire()?;
     let trimmed_id = validate_version_id(version_id)?.to_string();
 
-    // 1. Ayarları ve kullanıcı adını doğrula; standart Offline UUID v3 üret
+    // 1. Ayarları, kullanıcı adını ve aktif izole profili doğrula; standart Offline UUID v3 üret
     let cfg = config::load_config();
     config::validate_config(&cfg)?;
     let offline_uuid = auth::generate_offline_uuid(&cfg.username)?;
-    let game_dir = config::resolve_game_dir(&cfg.game_dir);
+    let shared_game_dir = config::resolve_game_dir(&cfg.game_dir);
 
-    // 2. Başlatma öncesi proaktif Java kontrolü (Java eksikse boşuna oyun dosyası indirmeden net uyarı ver)
-    if let Ok(pre_spec) = resolve_required_java_spec_for_version(cache, &game_dir, &trimmed_id).await {
-        resolve_java_for_spec(cache, &game_dir, &pre_spec, false).await?;
+    let profiles = list_profiles_in_dir(&shared_game_dir, &cfg)?;
+    let active_profile = if let Some(requested_id) = profile_id {
+        let valid_id = config::validate_profile_id(requested_id)?;
+        profiles
+            .into_iter()
+            .find(|p| p.id == valid_id)
+            .ok_or_else(|| KernoError::ProfileNotFound(valid_id.to_string()))?
+    } else {
+        profiles
+            .iter()
+            .find(|p| p.id == cfg.active_profile_id)
+            .cloned()
+            .or_else(|| profiles.into_iter().next())
+            .ok_or_else(|| KernoError::ProfileNotFound(cfg.active_profile_id.clone()))?
+    };
+
+    let effective_ram_mb = active_profile.memory_mb.unwrap_or(cfg.ram_mb);
+    if !(config::MIN_RAM_MB..=config::MAX_RAM_MB).contains(&effective_ram_mb) {
+        return Err(KernoError::InvalidRam(effective_ram_mb));
     }
 
-    // 3. Eksik dosya varsa önce Faz 2 indirme/doğrulama akışını çalıştır
-    if !is_version_locally_ready(&game_dir, &trimmed_id).await {
+    let instance_dir = profile_dir_in_dir(&shared_game_dir, &active_profile.id)?;
+    fs::create_dir_all(&instance_dir)
+        .await
+        .map_err(|e| KernoError::Io(format!("{}: {e}", instance_dir.display())))?;
+
+    // 2. Başlatma öncesi proaktif Java kontrolü (Java eksikse boşuna oyun dosyası indirmeden net uyarı ver)
+    if let Ok(pre_spec) =
+        resolve_required_java_spec_for_version(cache, &shared_game_dir, &trimmed_id).await
+    {
+        resolve_java_for_spec(cache, &shared_game_dir, &pre_spec, false).await?;
+    }
+
+    // 3. Eksik dosya varsa önce Faz 2 indirme/doğrulama akışını çalıştır (ortak mc_data/ kökünde)
+    if !is_version_locally_ready(&shared_game_dir, &trimmed_id).await {
         install_version(&trimmed_id, on_progress).await?;
     }
 
     // 4. Sürüm detay JSON'unu oku ve öncelikli Java (Sistem -> Kerno) çözümlemesini doğrula
     let version_json_path = safe_join_relative(
-        &game_dir,
+        &shared_game_dir,
         &format!("versions/{trimmed_id}/{trimmed_id}.json"),
     )?;
     let raw_json = fs::read_to_string(&version_json_path)
@@ -785,7 +1093,8 @@ where
 
     let required_spec = details.required_java_spec();
     cache.set_cached_version_java_spec(&trimmed_id, required_spec.clone());
-    let resolved_java = resolve_java_for_spec(cache, &game_dir, &required_spec, false).await?;
+    let resolved_java =
+        resolve_java_for_spec(cache, &shared_game_dir, &required_spec, false).await?;
     let java_install = resolved_java.installation;
     let java_source_label = if resolved_java.source == "managed" {
         "Kerno"
@@ -793,9 +1102,10 @@ where
         "Sistem"
     };
 
-    // 5. Native `.dll` dosyalarını Zip Slip korumasıyla `versions/<id>/natives` altına çıkar
-    let natives_dir = safe_join_relative(&game_dir, &format!("versions/{trimmed_id}/natives"))?;
-    let native_jars = resolve_native_jars(&game_dir, &details)?;
+    // 5. Native `.dll` dosyalarını Zip Slip korumasıyla paylaşılan `versions/<id>/natives` altına çıkar
+    let natives_dir =
+        safe_join_relative(&shared_game_dir, &format!("versions/{trimmed_id}/natives"))?;
+    let native_jars = resolve_native_jars(&shared_game_dir, &details)?;
     let natives_dir_clone = natives_dir.clone();
     let extracted_count = tokio::task::spawn_blocking(move || {
         extract_natives_from_jars(&native_jars, &natives_dir_clone)
@@ -803,20 +1113,20 @@ where
     .await
     .map_err(|e| KernoError::NativeExtract(e.to_string()))??;
 
-    // 6. Classpath ve LaunchParams hazırla
-    let classpath_jars = resolve_classpath_jars(&game_dir, &details)?;
-    let assets_dir = game_dir.join("assets");
+    // 6. Paylaşılan classpath/assets + izole profil `--gameDir` ile LaunchParams hazırla
+    let classpath_jars = resolve_classpath_jars(&shared_game_dir, &details)?;
+    let assets_dir = shared_game_dir.join("assets");
 
     let launch_params = LaunchParams {
         java_path: java_install.path.clone(),
-        ram_mb: cfg.ram_mb,
+        ram_mb: effective_ram_mb,
         natives_dir,
         classpath_jars,
         main_class: details.main_class.clone(),
         username: cfg.username.clone(),
         uuid: offline_uuid,
         version_id: details.id.clone(),
-        game_dir: game_dir.clone(),
+        game_dir: instance_dir.clone(),
         assets_dir,
         asset_index_id: details.asset_index.id.clone(),
     };
@@ -824,12 +1134,14 @@ where
     on_log(GameLogEvent {
         level: "stdout".to_string(),
         line: format!(
-            "[Kerno] Minecraft {} başlatılıyor | Java {} [{}] ({}) | RAM: {} MB | Native: {} dosya",
+            "[Kerno] Minecraft {} başlatılıyor | Profil: {} ({}) | Java {} [{}] ({}) | RAM: {} MB | Native: {} dosya",
             details.id,
+            active_profile.name,
+            active_profile.id,
             java_install.major_version,
             java_source_label,
             java_install.path.display(),
-            cfg.ram_mb,
+            effective_ram_mb,
             extracted_count
         ),
     });
@@ -962,6 +1274,88 @@ mod tests {
             .await
             .expect("cache hit");
         assert_eq!(second, first);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn profile_crud_path_security_and_last_profile_protection_work() {
+        let temp_dir = unique_temp_dir("profiller_şğü");
+        let cfg = config::default_config_for_dir(&temp_dir);
+
+        // 1. İlk listelemede otomatik Varsayılan profil oluşturulmalı
+        let initial = list_profiles_in_dir(&temp_dir, &cfg).expect("list initial");
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].id, crate::models::DEFAULT_PROFILE_ID);
+        assert_eq!(initial[0].name, crate::models::DEFAULT_PROFILE_NAME);
+
+        // 2. Son profil silinememeli
+        let err = delete_profile_in_dir(&temp_dir, &cfg, &initial[0].id)
+            .expect_err("son profil silinmemeliydi");
+        assert!(matches!(err, KernoError::CannotDeleteLastProfile));
+
+        // 3. Yol kaçışı (..) ve mutlak yol girişimleri kesinlikle reddedilmeli
+        for unsafe_id in ["..", "../versions", "a/b", r"a\b", r"C:\Windows", ".hidden"] {
+            assert!(
+                profile_dir_in_dir(&temp_dir, unsafe_id).is_err(),
+                "güvensiz profil kimliği reddedilmeliydi: {unsafe_id}"
+            );
+            assert!(
+                delete_profile_in_dir(&temp_dir, &cfg, unsafe_id).is_err(),
+                "güvensiz profil silme reddedilmeliydi: {unsafe_id}"
+            );
+        }
+
+        // 4. Yeni profil oluşturma + çakışan isimde benzersiz slug üretimi
+        let p1 = create_profile_in_dir(
+            &temp_dir,
+            &CreateProfileInput {
+                name: "Survival 1.21".to_string(),
+                version_id: Some("1.21.4".to_string()),
+                memory_mb: Some(6144),
+            },
+        )
+        .expect("create p1");
+        assert_eq!(p1.id, "survival-1-21");
+        assert_eq!(p1.memory_mb, Some(6144));
+        assert!(temp_dir
+            .join("instances")
+            .join(&p1.id)
+            .join("profile.json")
+            .is_file());
+
+        let p2 = create_profile_in_dir(
+            &temp_dir,
+            &CreateProfileInput {
+                name: "Survival 1.21".to_string(),
+                version_id: Some("1.20.4".to_string()),
+                memory_mb: None,
+            },
+        )
+        .expect("create p2");
+        assert_eq!(p2.id, "survival-1-21-2");
+
+        // 5. Güncelleme testi (created_at korunmalı)
+        let updated = update_profile_in_dir(
+            &temp_dir,
+            &UpdateProfileInput {
+                id: p1.id.clone(),
+                name: "Survival Güncel".to_string(),
+                version_id: Some("1.21.5".to_string()),
+                memory_mb: Some(8192),
+            },
+        )
+        .expect("update p1");
+        assert_eq!(updated.name, "Survival Güncel");
+        assert_eq!(updated.version_id.as_deref(), Some("1.21.5"));
+        assert_eq!(updated.memory_mb, Some(8192));
+        assert_eq!(updated.created_at, p1.created_at);
+
+        // 6. Birden fazla profil varken güvenli silme yalnızca hedef profil klasörünü kaldırmalı
+        let remaining = delete_profile_in_dir(&temp_dir, &cfg, &p2.id).expect("delete p2");
+        assert_eq!(remaining.len(), 2);
+        assert!(!temp_dir.join("instances").join(&p2.id).exists());
+        assert!(temp_dir.join("instances").join(&p1.id).is_dir());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

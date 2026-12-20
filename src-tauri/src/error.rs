@@ -13,6 +13,21 @@ pub enum KernoError {
     #[error("Oyun dizini boş olamaz.")]
     InvalidGameDir,
 
+    #[error("Geçersiz profil kimliği: {0}")]
+    InvalidProfileId(String),
+
+    #[error("Profil adı 1-40 karakter uzunluğunda olmalıdır.")]
+    InvalidProfileName,
+
+    #[error("Seçilen profil bulunamadı ({0}).")]
+    ProfileNotFound(String),
+
+    #[error("En az bir profil kalmalıdır; son profil silinemez.")]
+    CannotDeleteLastProfile,
+
+    #[error("Oyun çalışırken profil silinemez. Lütfen önce oyunu kapatın.")]
+    CannotDeleteProfileWhileGameRunning,
+
     #[error("Dosya işlemi başarısız oldu: {0}")]
     Io(String),
 
