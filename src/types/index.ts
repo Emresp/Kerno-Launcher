@@ -1,2 +1,15 @@
-// Faz 0 iskelet tipleri - Backend modelleriyle birebir uyumlu TypeScript arayüzleri
-export {};
+// Backend modelleriyle (src-tauri/src/models.rs) birebir uyumlu TypeScript arayüzleri.
+
+export interface Config {
+  username: string;
+  ram_mb: number;
+  game_dir: string;
+  selected_version: string | null;
+}
+
+export interface VersionSummary {
+  id: string;
+  version_type: string;
+  release_time: string;
+  url: string;
+}
