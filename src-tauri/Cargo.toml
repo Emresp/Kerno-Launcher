@@ -21,3 +21,9 @@ tokio = { version = "1", features = ["fs", "io-util", "sync", "time", "macros"] 
 sha1 = "0.10"
 md-5 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,6 +1,6 @@
 //! Sürüm indirme ve çevrimdışı oyun başlatma orkestrasyonu (Faz 2 + Faz 3).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -78,7 +78,7 @@ where
     let trimmed_id = validate_version_id(version_id)?;
 
     let cfg = config::load_config();
-    let game_dir = PathBuf::from(&cfg.game_dir);
+    let game_dir = config::resolve_game_dir(&cfg.game_dir);
     let client = build_http_client()?;
 
     // 1. Sürüm detay JSON'unu indir ve kaydet (`versions/<id>/<id>.json`)
@@ -224,7 +224,7 @@ where
     let cfg = config::load_config();
     config::validate_config(&cfg)?;
     let offline_uuid = auth::generate_offline_uuid(&cfg.username)?;
-    let game_dir = PathBuf::from(&cfg.game_dir);
+    let game_dir = config::resolve_game_dir(&cfg.game_dir);
 
     // 2. Eksik dosya varsa önce Faz 2 indirme/doğrulama akışını çalıştır
     if !is_version_locally_ready(&game_dir, &trimmed_id).await {

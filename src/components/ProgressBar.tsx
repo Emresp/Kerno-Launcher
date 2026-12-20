@@ -31,7 +31,7 @@ export function ProgressBar({ progress, installing }: ProgressBarProps) {
   return (
     <section
       aria-label="İndirme ilerlemesi"
-      className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/70 p-4"
+      className="shrink-0 space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-900/70 px-4 py-3"
     >
       <div className="flex items-center justify-between text-xs">
         <span className="font-medium text-zinc-200">{stageLabel}</span>
@@ -40,7 +40,7 @@ export function ProgressBar({ progress, installing }: ProgressBarProps) {
         </span>
       </div>
 
-      <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-800">
+      <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-800">
         <div
           className={`h-full rounded-full transition-all duration-150 ${
             isDone ? "bg-emerald-500" : "bg-sky-500"

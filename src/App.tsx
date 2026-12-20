@@ -149,7 +149,8 @@ export default function App() {
   }, [handleFetchVersions]);
 
   const usernameValid = config ? USERNAME_REGEX.test(config.username) : false;
-  const busy = installing || launching || gameRunning;
+  const gameDirValid = config ? config.game_dir.trim().length > 0 : false;
+  const busy = saving || installing || launching || gameRunning;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -160,6 +161,14 @@ export default function App() {
         type: "error",
         message:
           "Kullanıcı adı 3-16 karakter olmalı ve yalnızca İngilizce harf, rakam veya alt çizgi (_) içermelidir.",
+      });
+      return;
+    }
+
+    if (!config.game_dir.trim()) {
+      setNotice({
+        type: "error",
+        message: "İzole oyun dizini boş olamaz.",
       });
       return;
     }
@@ -193,6 +202,14 @@ export default function App() {
         type: "error",
         message:
           "İndirme öncesi geçerli bir kullanıcı adı girin (3-16 karakter, a-z, A-Z, 0-9, _).",
+      });
+      return;
+    }
+
+    if (!config.game_dir.trim()) {
+      setNotice({
+        type: "error",
+        message: "İzole oyun dizini boş olamaz.",
       });
       return;
     }
@@ -239,6 +256,14 @@ export default function App() {
       return;
     }
 
+    if (!config.game_dir.trim()) {
+      setNotice({
+        type: "error",
+        message: "İzole oyun dizini boş olamaz.",
+      });
+      return;
+    }
+
     const versionId = config.selected_version;
     setLaunching(true);
     setGameHasExited(false);
@@ -272,14 +297,14 @@ export default function App() {
   };
 
   return (
-    <main className="min-h-screen w-full bg-zinc-950 px-6 py-6 text-zinc-100">
-      <div className="mx-auto flex max-w-2xl flex-col gap-5">
+    <main className="flex h-screen w-full flex-col overflow-hidden bg-zinc-950 px-6 py-4 text-zinc-100">
+      <div className="mx-auto flex h-full w-full max-w-4xl flex-col gap-3.5">
         <Header />
 
         {notice && (
           <div
             role="status"
-            className={`rounded-lg border px-4 py-3 text-sm ${
+            className={`flex shrink-0 items-center justify-between gap-3 rounded-lg border px-3.5 py-2 text-xs ${
               notice.type === "error"
                 ? "border-red-900/80 bg-red-950/60 text-red-200"
                 : notice.type === "success"
@@ -287,7 +312,15 @@ export default function App() {
                   : "border-zinc-800 bg-zinc-900 text-zinc-200"
             }`}
           >
-            {notice.message}
+            <span className="leading-snug">{notice.message}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              aria-label="Bildirimi kapat"
+              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] opacity-70 transition hover:bg-white/10 hover:opacity-100"
+            >
+              ✕
+            </button>
           </div>
         )}
 
@@ -295,116 +328,133 @@ export default function App() {
           <>
             <form
               onSubmit={handleSave}
-              className="space-y-5 rounded-xl border border-zinc-800 bg-zinc-900/50 p-5"
+              className="shrink-0 space-y-3.5 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4"
             >
-              {/* Kullanıcı Adı */}
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="username"
-                  className="text-sm font-medium text-zinc-200"
-                >
-                  Kullanıcı Adı
-                </label>
-                <input
-                  id="username"
-                  type="text"
-                  value={config.username}
-                  maxLength={16}
-                  disabled={busy}
-                  onChange={(e) =>
-                    setConfig({ ...config, username: e.target.value })
-                  }
-                  placeholder="Player"
-                  className={`w-full rounded-lg border bg-zinc-900 px-3 py-2 text-sm text-zinc-100 outline-none transition disabled:cursor-not-allowed disabled:opacity-60 ${
-                    usernameValid
-                      ? "border-zinc-800 focus:border-emerald-500"
-                      : "border-red-700 focus:border-red-500"
-                  }`}
-                />
-                {!usernameValid && (
-                  <p className="text-xs text-red-400">
-                    3-16 karakter arası; yalnızca İngilizce harf (a-z, A-Z),
-                    rakam (0-9) ve alt çizgi (_) kullanın.
-                  </p>
-                )}
-              </div>
-
-              {/* RAM Limiti */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label
-                    htmlFor="ram-select"
-                    className="text-sm font-medium text-zinc-200"
-                  >
-                    Bellek (RAM) Limiti
-                  </label>
-                  <span className="text-xs text-zinc-400">
-                    {(config.ram_mb / 1024).toFixed(1)} GB ({config.ram_mb} MB)
-                  </span>
+              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                {/* Kullanıcı Adı */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="username"
+                      className="text-xs font-medium text-zinc-300"
+                    >
+                      Kullanıcı Adı
+                    </label>
+                    {!usernameValid && (
+                      <span className="text-[11px] text-red-400">
+                        3-16 karakter (a-z, 0-9, _)
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    id="username"
+                    type="text"
+                    value={config.username}
+                    maxLength={16}
+                    disabled={busy}
+                    onChange={(e) =>
+                      setConfig({ ...config, username: e.target.value })
+                    }
+                    placeholder="Player"
+                    className={`w-full rounded-lg border bg-zinc-950/90 px-3 py-1.5 text-sm text-zinc-100 outline-none transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                      usernameValid
+                        ? "border-zinc-800 focus:border-emerald-500"
+                        : "border-red-700 focus:border-red-500"
+                    }`}
+                  />
                 </div>
-                <select
-                  id="ram-select"
-                  value={config.ram_mb}
-                  disabled={busy}
-                  onChange={(e) =>
-                    setConfig({ ...config, ram_mb: Number(e.target.value) })
-                  }
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 outline-none transition focus:border-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  {!RAM_OPTIONS_MB.includes(config.ram_mb) && (
-                    <option value={config.ram_mb}>{config.ram_mb} MB</option>
-                  )}
-                  {RAM_OPTIONS_MB.map((mb) => (
-                    <option key={mb} value={mb}>
-                      {mb / 1024} GB ({mb} MB)
-                    </option>
-                  ))}
-                </select>
-              </div>
 
-              {/* Sürüm Listesi */}
-              <VersionSelect
-                versions={versions}
-                selectedVersion={config.selected_version}
-                loading={loadingVersions || busy}
-                onChange={(versionId) =>
-                  setConfig({ ...config, selected_version: versionId })
-                }
-                onRefresh={handleFetchVersions}
-              />
+                {/* RAM Limiti */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="ram-select"
+                      className="text-xs font-medium text-zinc-300"
+                    >
+                      Bellek (RAM) Limiti
+                    </label>
+                    <span className="font-mono text-[11px] text-zinc-400">
+                      {(config.ram_mb / 1024).toFixed(1)} GB ({config.ram_mb} MB)
+                    </span>
+                  </div>
+                  <select
+                    id="ram-select"
+                    value={config.ram_mb}
+                    disabled={busy}
+                    onChange={(e) =>
+                      setConfig({ ...config, ram_mb: Number(e.target.value) })
+                    }
+                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950/90 px-3 py-1.5 text-sm text-zinc-100 outline-none transition focus:border-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {!RAM_OPTIONS_MB.includes(config.ram_mb) && (
+                      <option value={config.ram_mb}>{config.ram_mb} MB</option>
+                    )}
+                    {RAM_OPTIONS_MB.map((mb) => (
+                      <option key={mb} value={mb}>
+                        {mb / 1024} GB ({mb} MB)
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-              {/* İzole Oyun Dizini */}
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="game-dir"
-                  className="text-sm font-medium text-zinc-200"
-                >
-                  İzole Oyun Dizini
-                </label>
-                <input
-                  id="game-dir"
-                  type="text"
-                  value={config.game_dir}
+                {/* Sürüm Listesi */}
+                <VersionSelect
+                  versions={versions}
+                  selectedVersion={config.selected_version}
+                  loading={loadingVersions}
                   disabled={busy}
-                  onChange={(e) =>
-                    setConfig({ ...config, game_dir: e.target.value })
+                  onChange={(versionId) =>
+                    setConfig({ ...config, selected_version: versionId })
                   }
-                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-xs text-zinc-300 outline-none transition focus:border-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
+                  onRefresh={handleFetchVersions}
                 />
+
+                {/* İzole Oyun Dizini */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="game-dir"
+                      className="text-xs font-medium text-zinc-300"
+                    >
+                      İzole Oyun Dizini
+                    </label>
+                    {!gameDirValid && (
+                      <span className="text-[11px] text-red-400">
+                        Boş olamaz
+                      </span>
+                    )}
+                  </div>
+                  <input
+                    id="game-dir"
+                    type="text"
+                    value={config.game_dir}
+                    disabled={busy}
+                    onChange={(e) =>
+                      setConfig({ ...config, game_dir: e.target.value })
+                    }
+                    className={`w-full rounded-lg border bg-zinc-950/90 px-3 py-1.5 font-mono text-xs text-zinc-300 outline-none transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                      gameDirValid
+                        ? "border-zinc-800 focus:border-emerald-500"
+                        : "border-red-700 focus:border-red-500"
+                    }`}
+                  />
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-zinc-800/80 pt-3">
                 <span className="text-xs text-zinc-500">
                   {versions.length > 0
                     ? `${versions.length} kararlı sürüm listelendi`
-                    : "Çevrimdışı / Sürüm listesi yok"}
+                    : config.selected_version
+                      ? `Çevrimdışı mod — kayıtlı sürüm: ${config.selected_version}`
+                      : "Çevrimdışı / Sürüm listesi yok"}
                 </span>
 
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="submit"
-                    disabled={saving || busy || !usernameValid}
-                    className="rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-sm font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
+                    disabled={busy || !usernameValid || !gameDirValid}
+                    className="rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {saving ? "Kaydediliyor..." : "Ayarları Kaydet"}
                   </button>
@@ -413,9 +463,12 @@ export default function App() {
                     type="button"
                     onClick={handleInstall}
                     disabled={
-                      busy || !usernameValid || !config.selected_version
+                      busy ||
+                      !usernameValid ||
+                      !gameDirValid ||
+                      !config.selected_version
                     }
-                    className="rounded-lg border border-sky-700/80 bg-sky-900/60 px-3.5 py-2 text-sm font-medium text-sky-100 transition hover:bg-sky-800/70 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="rounded-lg border border-sky-700/80 bg-sky-900/60 px-3.5 py-1.5 text-xs font-medium text-sky-100 transition hover:bg-sky-800/70 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {installing ? "İndiriliyor..." : "Sürümü İndir / Kur"}
                   </button>
@@ -424,9 +477,12 @@ export default function App() {
                     type="button"
                     onClick={handleLaunch}
                     disabled={
-                      busy || !usernameValid || !config.selected_version
+                      busy ||
+                      !usernameValid ||
+                      !gameDirValid ||
+                      !config.selected_version
                     }
-                    className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {launching
                       ? "Başlatılıyor..."

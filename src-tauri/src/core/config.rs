@@ -38,6 +38,21 @@ pub fn default_game_dir(base_dir: &Path) -> PathBuf {
     base_dir.join("mc_data")
 }
 
+/// Yapılandırmadaki `game_dir` değerini mutlak/göreli ayrımıyla UTF-8 güvenli `PathBuf` olarak çözer.
+/// Göreli yollar her zaman çalışan ikilinin temel dizinine (`base_dir`) göre çözülür (tam taşınabilirlik).
+pub fn resolve_game_dir_for_base(raw_game_dir: &str, base_dir: &Path) -> PathBuf {
+    let candidate = PathBuf::from(raw_game_dir.trim());
+    if candidate.is_absolute() {
+        candidate
+    } else {
+        base_dir.join(candidate)
+    }
+}
+
+pub fn resolve_game_dir(raw_game_dir: &str) -> PathBuf {
+    resolve_game_dir_for_base(raw_game_dir, &app_base_dir())
+}
+
 pub fn default_config_for_dir(base_dir: &Path) -> Config {
     Config {
         username: DEFAULT_USERNAME.to_string(),
@@ -198,5 +213,20 @@ mod tests {
         assert_eq!(loaded, custom);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn resolve_game_dir_supports_portable_relative_and_absolute_paths() {
+        let portable_root = PathBuf::from(r"D:\Taşınabilir\Kerno");
+        assert_eq!(
+            resolve_game_dir_for_base("mc_data", &portable_root),
+            portable_root.join("mc_data")
+        );
+
+        let explicit_abs = PathBuf::from(r"C:\Oyunlar\Özel Klasör");
+        assert_eq!(
+            resolve_game_dir_for_base(r"C:\Oyunlar\Özel Klasör", &portable_root),
+            explicit_abs
+        );
     }
 }

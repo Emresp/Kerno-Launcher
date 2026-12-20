@@ -14,8 +14,11 @@
       {
         "label": "main",
         "title": "Kerno",
-        "width": 960,
-        "height": 600,
+        "width": 900,
+        "height": 640,
+        "minWidth": 760,
+        "minHeight": 560,
+        "center": true,
         "resizable": true,
         "backgroundColor": "#09090b"
       }
