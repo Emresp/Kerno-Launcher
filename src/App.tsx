@@ -1,62 +1,108 @@
-import { useCallback, useEffect, useState } from "react";
-import { Header } from "./components/Header";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { JavaStatusBadge } from "./components/JavaStatusBadge";
 import { LogViewer } from "./components/LogViewer";
 import { ProgressBar } from "./components/ProgressBar";
+import { SettingsView } from "./components/SettingsView";
+import { Sidebar } from "./components/Sidebar";
 import { VersionSelect } from "./components/VersionSelect";
 import {
+  checkJavaForVersion,
   fetchVersions,
   installVersion,
   launchGame,
+  listInstalledVersions,
   loadConfig,
   onDownloadProgress,
   onGameExit,
   onGameLog,
+  openGameDir,
   saveConfig,
 } from "./services/tauri";
 import type {
   Config,
   GameLogEvent,
+  JavaVersionStatus,
   ProgressEvent,
+  TabId,
   VersionSummary,
 } from "./types";
 
 const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,16}$/;
-const RAM_OPTIONS_MB = [1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384];
-const MAX_LOG_LINES = 2000;
+const MAX_LOG_LINES = 1500;
 
 interface StatusNotice {
   type: "success" | "error" | "info";
   message: string;
 }
 
+function getUsernameError(username: string): string | null {
+  if (USERNAME_REGEX.test(username)) return null;
+  if (/[^\x00-\x7F]/.test(username)) {
+    return "Türkçe karakter kullanılamaz (yalnızca a-z, A-Z, 0-9, _).";
+  }
+  if (/\s/.test(username)) {
+    return "Kullanıcı adında boşluk kullanılamaz.";
+  }
+  if (username.length < 3 || username.length > 16) {
+    return "Kullanıcı adı 3-16 karakter olmalıdır.";
+  }
+  return "Yalnızca İngilizce harf, rakam veya alt çizgi (_) kullanılabilir.";
+}
+
 export default function App() {
+  const [activeTab, setActiveTab] = useState<TabId>("play");
   const [config, setConfig] = useState<Config | null>(null);
   const [versions, setVersions] = useState<VersionSummary[]>([]);
+  const [installedVersions, setInstalledVersions] = useState<string[]>([]);
   const [loadingVersions, setLoadingVersions] = useState<boolean>(true);
+
+  const [javaStatus, setJavaStatus] = useState<JavaVersionStatus | null>(null);
+  const [checkingJava, setCheckingJava] = useState<boolean>(false);
+  const [javaError, setJavaError] = useState<string | null>(null);
+  const javaReqIdRef = useRef<number>(0);
+
   const [saving, setSaving] = useState<boolean>(false);
   const [installing, setInstalling] = useState<boolean>(false);
   const [launching, setLaunching] = useState<boolean>(false);
   const [gameRunning, setGameRunning] = useState<boolean>(false);
   const [gameHasExited, setGameHasExited] = useState<boolean>(false);
   const [gameExitCode, setGameExitCode] = useState<number | null>(null);
+
   const [logs, setLogs] = useState<GameLogEvent[]>([]);
   const [progress, setProgress] = useState<ProgressEvent | null>(null);
   const [notice, setNotice] = useState<StatusNotice | null>(null);
 
+  const refreshInstalledVersions = useCallback(async () => {
+    try {
+      const installed = await listInstalledVersions();
+      setInstalledVersions(installed);
+      return installed;
+    } catch {
+      return [];
+    }
+  }, []);
+
   const handleFetchVersions = useCallback(async () => {
     setLoadingVersions(true);
     try {
-      const list = await fetchVersions();
+      const [list, installed] = await Promise.all([
+        fetchVersions(),
+        refreshInstalledVersions(),
+      ]);
       setVersions(list);
       setConfig((prev) => {
         if (!prev) return prev;
-        if (!prev.selected_version && list.length > 0) {
-          return { ...prev, selected_version: list[0].id };
+        if (!prev.selected_version) {
+          const fallback = installed[0] ?? list[0]?.id ?? null;
+          if (fallback) {
+            return { ...prev, selected_version: fallback };
+          }
         }
         return prev;
       });
       setNotice((prev) => (prev?.type === "error" ? null : prev));
     } catch (err) {
+      await refreshInstalledVersions();
       const message =
         typeof err === "string"
           ? err
@@ -65,8 +111,44 @@ export default function App() {
     } finally {
       setLoadingVersions(false);
     }
-  }, []);
+  }, [refreshInstalledVersions]);
 
+  const runJavaCheck = useCallback(
+    async (versionId: string | null, forceRefresh = false) => {
+      const reqId = ++javaReqIdRef.current;
+      if (!versionId) {
+        setJavaStatus(null);
+        setJavaError(null);
+        setCheckingJava(false);
+        return;
+      }
+
+      setCheckingJava(true);
+      setJavaError(null);
+      try {
+        const result = await checkJavaForVersion(versionId, forceRefresh);
+        if (javaReqIdRef.current === reqId) {
+          setJavaStatus(result);
+        }
+      } catch (err) {
+        if (javaReqIdRef.current === reqId) {
+          setJavaStatus(null);
+          setJavaError(
+            typeof err === "string"
+              ? err
+              : "Java gereksinimi doğrulanamadı."
+          );
+        }
+      } finally {
+        if (javaReqIdRef.current === reqId) {
+          setCheckingJava(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Uygulama açılışında tek seferlik dinleyici kaydı + config + sürüm yükleme
   useEffect(() => {
     let active = true;
     const unlisteners: Array<() => void> = [];
@@ -103,7 +185,7 @@ export default function App() {
               if (event.code !== null && event.code !== 0) {
                 setNotice({
                   type: "error",
-                  message: `Oyun hata ile kapandı (çıkış kodu: ${event.code}). Ayrıntılar için aşağıdaki konsol çıktısını inceleyin.`,
+                  message: `Oyun hata ile kapandı (çıkış kodu: ${event.code}). Ayrıntılar için Konsol sekmesini inceleyin.`,
                 });
               } else {
                 setNotice({
@@ -119,8 +201,12 @@ export default function App() {
       }
 
       try {
-        const loaded = await loadConfig();
+        const [loaded, installed] = await Promise.all([
+          loadConfig(),
+          listInstalledVersions().catch(() => [] as string[]),
+        ]);
         if (active) {
+          setInstalledVersions(installed);
           setConfig(loaded);
         }
       } catch (err) {
@@ -148,20 +234,52 @@ export default function App() {
     };
   }, [handleFetchVersions]);
 
-  const usernameValid = config ? USERNAME_REGEX.test(config.username) : false;
+  const selectedVersion = config?.selected_version ?? null;
+
+  // Sürüm değiştiğinde (veya ilk sürüm seçildiğinde) yalnızca tekil sürüm için Java kontrolü yap
+  useEffect(() => {
+    void runJavaCheck(selectedVersion, false);
+  }, [selectedVersion, runJavaCheck]);
+
+  const installedSet = useMemo(
+    () => new Set(installedVersions),
+    [installedVersions]
+  );
+
+  const isSelectedInstalled = Boolean(
+    selectedVersion && installedSet.has(selectedVersion)
+  );
+
+  const usernameError = config ? getUsernameError(config.username) : null;
+  const usernameValid = config !== null && usernameError === null;
   const gameDirValid = config ? config.game_dir.trim().length > 0 : false;
   const busy = saving || installing || launching || gameRunning;
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const persistConfigSilently = useCallback(async (next: Config) => {
+    if (!USERNAME_REGEX.test(next.username) || !next.game_dir.trim()) {
+      return;
+    }
+    try {
+      await saveConfig(next);
+    } catch {
+      // Kullanıcı adı veya dizin geçersizse sessizce geç; kullanıcı kaydet/başlat anında görür.
+    }
+  }, []);
+
+  const handleVersionChange = (versionId: string | null) => {
+    if (!config) return;
+    const next: Config = { ...config, selected_version: versionId };
+    setConfig(next);
+    setProgress(null);
+    void persistConfigSilently(next);
+  };
+
+  const handleSaveSettings = async () => {
     if (!config || busy) return;
 
-    if (!USERNAME_REGEX.test(config.username)) {
-      setNotice({
-        type: "error",
-        message:
-          "Kullanıcı adı 3-16 karakter olmalı ve yalnızca İngilizce harf, rakam veya alt çizgi (_) içermelidir.",
-      });
+    const uErr = getUsernameError(config.username);
+    if (uErr) {
+      setNotice({ type: "error", message: uErr });
       return;
     }
 
@@ -177,6 +295,8 @@ export default function App() {
     setNotice(null);
     try {
       await saveConfig(config);
+      await refreshInstalledVersions();
+      await runJavaCheck(config.selected_version, false);
       setNotice({
         type: "success",
         message: "Ayarlar başarıyla config.json dosyasına kaydedildi.",
@@ -194,15 +314,26 @@ export default function App() {
     }
   };
 
-  const handleInstall = async () => {
-    if (!config || !config.selected_version || busy) return;
-
-    if (!USERNAME_REGEX.test(config.username)) {
+  const handleOpenGameDir = async () => {
+    try {
+      await openGameDir();
+    } catch (err) {
       setNotice({
         type: "error",
         message:
-          "İndirme öncesi geçerli bir kullanıcı adı girin (3-16 karakter, a-z, A-Z, 0-9, _).",
+          typeof err === "string"
+            ? err
+            : "Oyun klasörü dosya gezgininde açılamadı.",
       });
+    }
+  };
+
+  const handleVerifyOrInstall = async () => {
+    if (!config || !config.selected_version || busy) return;
+
+    const uErr = getUsernameError(config.username);
+    if (uErr) {
+      setNotice({ type: "error", message: uErr });
       return;
     }
 
@@ -221,15 +352,17 @@ export default function App() {
       stage: "manifest",
       current: 0,
       total: 0,
-      file_name: `${versionId} hazırlanıyor...`,
+      file_name: `${versionId} dosyaları doğrulanıyor...`,
     });
 
     try {
       await saveConfig(config);
       await installVersion(versionId);
+      await refreshInstalledVersions();
+      await runJavaCheck(versionId, false);
       setNotice({
         type: "success",
-        message: `Minecraft ${versionId} dosyaları başarıyla indirildi ve SHA-1 doğrulaması tamamlandı.`,
+        message: `Minecraft ${versionId} dosyaları SHA-1 ile doğrulandı ve hazır.`,
       });
     } catch (err) {
       setNotice({
@@ -237,7 +370,7 @@ export default function App() {
         message:
           typeof err === "string"
             ? err
-            : "Sürüm indirilirken beklenmeyen bir hata oluştu.",
+            : "Sürüm doğrulanırken beklenmeyen bir hata oluştu.",
       });
     } finally {
       setInstalling(false);
@@ -247,12 +380,9 @@ export default function App() {
   const handleLaunch = async () => {
     if (!config || !config.selected_version || busy) return;
 
-    if (!USERNAME_REGEX.test(config.username)) {
-      setNotice({
-        type: "error",
-        message:
-          "Geçersiz kullanıcı adı: yalnızca 3-16 karakter arası İngilizce harf, rakam veya alt çizgi (_) kullanılabilir.",
-      });
+    const uErr = getUsernameError(config.username);
+    if (uErr) {
+      setNotice({ type: "error", message: uErr });
       return;
     }
 
@@ -265,25 +395,41 @@ export default function App() {
     }
 
     const versionId = config.selected_version;
+    const needsDownload = !installedSet.has(versionId);
     setLaunching(true);
     setGameHasExited(false);
     setGameExitCode(null);
     setLogs([]);
+    setProgress(
+      needsDownload
+        ? {
+            stage: "manifest",
+            current: 0,
+            total: 0,
+            file_name: `${versionId} indiriliyor...`,
+          }
+        : null
+    );
     setNotice({
       type: "info",
-      message: `Minecraft ${versionId} başlatılmaya hazırlanıyor...`,
+      message: needsDownload
+        ? `Minecraft ${versionId} indiriliyor ve başlatılmaya hazırlanıyor...`
+        : `Minecraft ${versionId} başlatılıyor...`,
     });
 
     try {
       await saveConfig(config);
       await launchGame(versionId);
+      await refreshInstalledVersions();
       setGameRunning(true);
+      setProgress(null);
       setNotice({
         type: "success",
-        message: `Minecraft ${versionId} başlatıldı. Canlı çıktı aşağıdaki konsoldan izlenebilir.`,
+        message: `Minecraft ${versionId} başlatıldı. Canlı çıktı Konsol sekmesinden izlenebilir.`,
       });
     } catch (err) {
       setGameRunning(false);
+      await refreshInstalledVersions();
       setNotice({
         type: "error",
         message:
@@ -296,53 +442,102 @@ export default function App() {
     }
   };
 
+  const primaryActionLabel = launching
+    ? isSelectedInstalled
+      ? "Başlatılıyor..."
+      : "İndiriliyor..."
+    : gameRunning
+      ? "Oyun Çalışıyor"
+      : isSelectedInstalled
+        ? "Oyunu Başlat"
+        : "İndir ve Başlat";
+
   return (
-    <main className="flex h-screen w-full flex-col overflow-hidden bg-zinc-950 px-6 py-4 text-zinc-100">
-      <div className="mx-auto flex h-full w-full max-w-4xl flex-col gap-3.5">
-        <Header />
+    <div className="flex h-screen w-full overflow-hidden bg-zinc-950 text-zinc-100">
+      <Sidebar
+        activeTab={activeTab}
+        gameRunning={gameRunning}
+        onSelectTab={setActiveTab}
+      />
 
-        {notice && (
-          <div
-            role="status"
-            className={`flex shrink-0 items-center justify-between gap-3 rounded-lg border px-3.5 py-2 text-xs ${
-              notice.type === "error"
-                ? "border-red-900/80 bg-red-950/60 text-red-200"
-                : notice.type === "success"
-                  ? "border-emerald-900/80 bg-emerald-950/60 text-emerald-200"
-                  : "border-zinc-800 bg-zinc-900 text-zinc-200"
-            }`}
-          >
-            <span className="leading-snug">{notice.message}</span>
-            <button
-              type="button"
-              onClick={() => setNotice(null)}
-              aria-label="Bildirimi kapat"
-              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] opacity-70 transition hover:bg-white/10 hover:opacity-100"
-            >
-              ✕
-            </button>
-          </div>
-        )}
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden px-6 py-5">
+        <div className="mx-auto flex h-full w-full max-w-3xl flex-col gap-4">
+          {/* Üst Sekme Başlığı */}
+          <header className="flex shrink-0 items-center justify-between border-b border-zinc-800/80 pb-3">
+            <div>
+              <h1 className="text-base font-semibold tracking-tight text-zinc-100">
+                {activeTab === "play"
+                  ? "Oyna"
+                  : activeTab === "console"
+                    ? "Konsol"
+                    : "Ayarlar"}
+              </h1>
+              <p className="text-xs text-zinc-500">
+                {activeTab === "play"
+                  ? "Profilinizi ve Minecraft sürümünüzü seçip tek tıkla başlatın."
+                  : activeTab === "console"
+                    ? "Canlı JVM ve Minecraft çıktı akışı (en fazla 1.500 satır)."
+                    : "Bellek limiti ve izole oyun klasörü yapılandırması."}
+              </p>
+            </div>
 
-        {config ? (
-          <>
-            <form
-              onSubmit={handleSave}
-              className="shrink-0 space-y-3.5 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4"
+            {config && activeTab === "play" && (
+              <div className="hidden items-center gap-2 sm:flex">
+                <span className="rounded-md border border-zinc-800 bg-zinc-900/80 px-2.5 py-1 font-mono text-[11px] text-zinc-400">
+                  RAM: {(config.ram_mb / 1024).toFixed(1)} GB
+                </span>
+              </div>
+            )}
+          </header>
+
+          {/* Bildirim Çubuğu */}
+          {notice && (
+            <div
+              role="status"
+              className={`flex shrink-0 items-center justify-between gap-3 rounded-lg border px-3.5 py-2 text-xs ${
+                notice.type === "error"
+                  ? "border-red-900/80 bg-red-950/60 text-red-200"
+                  : notice.type === "success"
+                    ? "border-emerald-900/80 bg-emerald-950/60 text-emerald-200"
+                    : "border-zinc-800 bg-zinc-900 text-zinc-200"
+              }`}
             >
-              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+              <span className="leading-snug">{notice.message}</span>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                aria-label="Bildirimi kapat"
+                className="shrink-0 rounded px-1.5 py-0.5 text-[11px] opacity-70 transition hover:bg-white/10 hover:opacity-100"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
+          {!config ? (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 text-sm text-zinc-400">
+              Ayarlar yükleniyor...
+            </div>
+          ) : activeTab === "play" ? (
+            <div className="flex min-h-0 flex-1 flex-col justify-between gap-4">
+              {/* Profil + Sürüm + Proaktif Java Kartı */}
+              <section className="space-y-4 rounded-xl border border-zinc-800 bg-zinc-900/50 p-5">
                 {/* Kullanıcı Adı */}
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
                     <label
                       htmlFor="username"
                       className="text-xs font-medium text-zinc-300"
                     >
-                      Kullanıcı Adı
+                      Kullanıcı Adı (Çevrimdışı Profil)
                     </label>
-                    {!usernameValid && (
+                    {usernameError ? (
                       <span className="text-[11px] text-red-400">
-                        3-16 karakter (a-z, 0-9, _)
+                        {usernameError}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-zinc-500">
+                        {config.username.length}/16
                       </span>
                     )}
                   </div>
@@ -355,8 +550,9 @@ export default function App() {
                     onChange={(e) =>
                       setConfig({ ...config, username: e.target.value })
                     }
+                    onBlur={() => void persistConfigSilently(config)}
                     placeholder="Player"
-                    className={`w-full rounded-lg border bg-zinc-950/90 px-3 py-1.5 text-sm text-zinc-100 outline-none transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                    className={`w-full rounded-lg border bg-zinc-950/90 px-3 py-2 text-sm text-zinc-100 outline-none transition disabled:cursor-not-allowed disabled:opacity-60 ${
                       usernameValid
                         ? "border-zinc-800 focus:border-emerald-500"
                         : "border-red-700 focus:border-red-500"
@@ -364,140 +560,135 @@ export default function App() {
                   />
                 </div>
 
-                {/* RAM Limiti */}
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between">
-                    <label
-                      htmlFor="ram-select"
-                      className="text-xs font-medium text-zinc-300"
-                    >
-                      Bellek (RAM) Limiti
-                    </label>
-                    <span className="font-mono text-[11px] text-zinc-400">
-                      {(config.ram_mb / 1024).toFixed(1)} GB ({config.ram_mb} MB)
-                    </span>
-                  </div>
-                  <select
-                    id="ram-select"
-                    value={config.ram_mb}
-                    disabled={busy}
-                    onChange={(e) =>
-                      setConfig({ ...config, ram_mb: Number(e.target.value) })
-                    }
-                    className="w-full rounded-lg border border-zinc-800 bg-zinc-950/90 px-3 py-1.5 text-sm text-zinc-100 outline-none transition focus:border-emerald-500 disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    {!RAM_OPTIONS_MB.includes(config.ram_mb) && (
-                      <option value={config.ram_mb}>{config.ram_mb} MB</option>
-                    )}
-                    {RAM_OPTIONS_MB.map((mb) => (
-                      <option key={mb} value={mb}>
-                        {mb / 1024} GB ({mb} MB)
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {/* Sürüm Listesi */}
+                {/* Aranabilir Sürüm Seçici */}
                 <VersionSelect
                   versions={versions}
+                  installedVersions={installedVersions}
                   selectedVersion={config.selected_version}
                   loading={loadingVersions}
                   disabled={busy}
-                  onChange={(versionId) =>
-                    setConfig({ ...config, selected_version: versionId })
-                  }
+                  onChange={handleVersionChange}
                   onRefresh={handleFetchVersions}
                 />
 
-                {/* İzole Oyun Dizini */}
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between">
-                    <label
-                      htmlFor="game-dir"
-                      className="text-xs font-medium text-zinc-300"
-                    >
-                      İzole Oyun Dizini
-                    </label>
-                    {!gameDirValid && (
-                      <span className="text-[11px] text-red-400">
-                        Boş olamaz
-                      </span>
-                    )}
-                  </div>
-                  <input
-                    id="game-dir"
-                    type="text"
-                    value={config.game_dir}
+                {/* Proaktif Java Durum Satırı */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-3.5">
+                  <JavaStatusBadge
+                    versionId={selectedVersion}
+                    status={javaStatus}
+                    loading={checkingJava}
+                    error={javaError}
                     disabled={busy}
-                    onChange={(e) =>
-                      setConfig({ ...config, game_dir: e.target.value })
-                    }
-                    className={`w-full rounded-lg border bg-zinc-950/90 px-3 py-1.5 font-mono text-xs text-zinc-300 outline-none transition disabled:cursor-not-allowed disabled:opacity-60 ${
-                      gameDirValid
-                        ? "border-zinc-800 focus:border-emerald-500"
-                        : "border-red-700 focus:border-red-500"
-                    }`}
+                    onRefresh={() => void runJavaCheck(selectedVersion, true)}
                   />
+
+                  <span className="text-[11px] text-zinc-500">
+                    {installedVersions.length > 0
+                      ? `${installedVersions.length} kurulu sürüm`
+                      : "Henüz kurulu sürüm yok"}
+                  </span>
                 </div>
+              </section>
+
+              {/* İlerleme Çubuğu ve Akıllı Başlatma Alanı */}
+              <div className="space-y-3">
+                <ProgressBar
+                  progress={progress}
+                  active={installing || launching}
+                />
+
+                <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-medium text-zinc-200">
+                      {selectedVersion
+                        ? `Minecraft ${selectedVersion}`
+                        : "Sürüm seçilmedi"}
+                    </p>
+                    <p className="text-[11px] text-zinc-500">
+                      {!selectedVersion
+                        ? "Başlatmak için yukarıdan bir sürüm seçin."
+                        : isSelectedInstalled
+                          ? "Yerel dosyalar mevcut — çevrimdışı başlatılmaya hazır."
+                          : "Sürüm kurulu değil — tek tıkla indirilip başlatılacak."}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleVerifyOrInstall}
+                      disabled={
+                        busy ||
+                        !usernameValid ||
+                        !gameDirValid ||
+                        !config.selected_version
+                      }
+                      title="Sürüm dosyalarını SHA-1 ile yeniden doğrula ve eksikleri onar"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-800/90 px-3 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <svg
+                        viewBox="0 0 20 20"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth={1.75}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        className="h-3.5 w-3.5 text-zinc-300"
+                        aria-hidden="true"
+                      >
+                        <path d="M10 2.75 4 5.25v4.5c0 3.7 2.55 6.95 6 7.75 3.45-.8 6-4.05 6-7.75v-4.5l-6-2.5Z" />
+                        <path d="m7.5 10.25 1.75 1.75 3.5-3.75" />
+                      </svg>
+                      <span>{installing ? "Doğrulanıyor..." : "Doğrula"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleLaunch}
+                      disabled={
+                        busy ||
+                        !usernameValid ||
+                        !gameDirValid ||
+                        !config.selected_version
+                      }
+                      className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {isSelectedInstalled || gameRunning ? (
+                        <svg
+                          viewBox="0 0 20 20"
+                          fill="currentColor"
+                          className="h-3.5 w-3.5"
+                          aria-hidden="true"
+                        >
+                          <path d="M6.3 3.7A1.25 1.25 0 0 0 4.5 4.8v10.4a1.25 1.25 0 0 0 1.8 1.1l9.9-5.2a1.25 1.25 0 0 0 0-2.2L6.3 3.7Z" />
+                        </svg>
+                      ) : (
+                        <svg
+                          viewBox="0 0 20 20"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth={1.85}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className="h-3.5 w-3.5"
+                          aria-hidden="true"
+                        >
+                          <path d="M10 3.5v8.75" />
+                          <path d="m6.5 9.25 3.5 3.5 3.5-3.5" />
+                          <path d="M4 15.75h12" />
+                        </svg>
+                      )}
+                      <span>{primaryActionLabel}</span>
+                    </button>
+                  </div>
+                </section>
               </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-zinc-800/80 pt-3">
-                <span className="text-xs text-zinc-500">
-                  {versions.length > 0
-                    ? `${versions.length} kararlı sürüm listelendi`
-                    : config.selected_version
-                      ? `Çevrimdışı mod — kayıtlı sürüm: ${config.selected_version}`
-                      : "Çevrimdışı / Sürüm listesi yok"}
-                </span>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="submit"
-                    disabled={busy || !usernameValid || !gameDirValid}
-                    className="rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-1.5 text-xs font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {saving ? "Kaydediliyor..." : "Ayarları Kaydet"}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleInstall}
-                    disabled={
-                      busy ||
-                      !usernameValid ||
-                      !gameDirValid ||
-                      !config.selected_version
-                    }
-                    className="rounded-lg border border-sky-700/80 bg-sky-900/60 px-3.5 py-1.5 text-xs font-medium text-sky-100 transition hover:bg-sky-800/70 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {installing ? "İndiriliyor..." : "Sürümü İndir / Kur"}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleLaunch}
-                    disabled={
-                      busy ||
-                      !usernameValid ||
-                      !gameDirValid ||
-                      !config.selected_version
-                    }
-                    className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {launching
-                      ? "Başlatılıyor..."
-                      : gameRunning
-                        ? "Oyun Çalışıyor"
-                        : "Oyunu Başlat"}
-                  </button>
-                </div>
-              </div>
-            </form>
-
-            <ProgressBar progress={progress} installing={installing} />
-
+            </div>
+          ) : activeTab === "console" ? (
+            /* Konsol sekmesi aktif değilken LogViewer DOM'a hiç render edilmez */
             <LogViewer
               logs={logs}
+              maxLines={MAX_LOG_LINES}
               running={gameRunning}
               exitCode={gameExitCode}
               hasExited={gameHasExited}
@@ -509,13 +700,19 @@ export default function App() {
                 }
               }}
             />
-          </>
-        ) : (
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 text-sm text-zinc-400">
-            Ayarlar yükleniyor...
-          </div>
-        )}
-      </div>
-    </main>
+          ) : (
+            <SettingsView
+              config={config}
+              busy={busy}
+              saving={saving}
+              usernameValid={usernameValid}
+              onChangeConfig={setConfig}
+              onSave={handleSaveSettings}
+              onOpenGameDir={handleOpenGameDir}
+            />
+          )}
+        </div>
+      </main>
+    </div>
   );
 }

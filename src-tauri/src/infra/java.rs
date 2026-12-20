@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::os::windows::process::CommandExt;
 
 use crate::error::KernoError;
+use crate::models::JavaVersionStatus;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -221,8 +222,8 @@ pub fn select_best_java(
     })
 }
 
-/// Sistemde `required_major` gereksinimini karşılayan en uygun Java kurulumunu döner.
-pub fn find_compatible_java(required_major: u32) -> Result<JavaInstallation, KernoError> {
+/// Sistemde tespit edilebilen tüm geçerli Java kurulumlarını döner.
+pub fn discover_all_java_installations() -> Vec<JavaInstallation> {
     let candidates = discover_java_candidates();
     let mut installations = Vec::new();
 
@@ -235,6 +236,53 @@ pub fn find_compatible_java(required_major: u32) -> Result<JavaInstallation, Ker
         }
     }
 
+    installations
+}
+
+/// Önbellekteki/tespit edilen Java listesini belirli bir sürüm gereksinimine göre değerlendirir.
+pub fn evaluate_java_status(
+    version_id: &str,
+    required_major: u32,
+    installations: &[JavaInstallation],
+) -> JavaVersionStatus {
+    let mut installed_majors: Vec<u32> = installations.iter().map(|j| j.major_version).collect();
+    installed_majors.sort_unstable();
+    installed_majors.dedup();
+
+    match select_best_java(installations, required_major) {
+        Ok(best) => JavaVersionStatus {
+            version_id: version_id.to_string(),
+            status: "ready".to_string(),
+            compatible: true,
+            required_major,
+            detected_major: Some(best.major_version),
+            installed_majors,
+            selected_path: Some(best.path.to_string_lossy().into_owned()),
+        },
+        Err(KernoError::IncompatibleJava { .. }) => JavaVersionStatus {
+            version_id: version_id.to_string(),
+            status: "mismatch".to_string(),
+            compatible: false,
+            required_major,
+            detected_major: installed_majors.last().copied(),
+            installed_majors,
+            selected_path: None,
+        },
+        Err(_) => JavaVersionStatus {
+            version_id: version_id.to_string(),
+            status: "missing".to_string(),
+            compatible: false,
+            required_major,
+            detected_major: None,
+            installed_majors,
+            selected_path: None,
+        },
+    }
+}
+
+/// Sistemde `required_major` gereksinimini karşılayan en uygun Java kurulumunu döner.
+pub fn find_compatible_java(required_major: u32) -> Result<JavaInstallation, KernoError> {
+    let installations = discover_all_java_installations();
     select_best_java(&installations, required_major)
 }
 
@@ -293,5 +341,45 @@ mod tests {
 
         let err_empty = select_best_java(&[], 21).expect_err("no java");
         assert!(matches!(err_empty, KernoError::JavaNotFound { required: 21 }));
+    }
+
+    #[test]
+    fn evaluates_java_status_ready_mismatch_and_missing() {
+        let installs = vec![
+            JavaInstallation {
+                path: PathBuf::from(r"C:\Java\jdk-17\bin\java.exe"),
+                major_version: 17,
+            },
+            JavaInstallation {
+                path: PathBuf::from(r"C:\Java\jdk-21\bin\java.exe"),
+                major_version: 21,
+            },
+        ];
+
+        let ready_exact = evaluate_java_status("1.21.4", 21, &installs);
+        assert_eq!(ready_exact.status, "ready");
+        assert!(ready_exact.compatible);
+        assert_eq!(ready_exact.required_major, 21);
+        assert_eq!(ready_exact.detected_major, Some(21));
+        assert_eq!(ready_exact.installed_majors, vec![17, 21]);
+        assert!(ready_exact.selected_path.is_some());
+
+        let ready_higher = evaluate_java_status("1.16.5", 8, &installs);
+        assert_eq!(ready_higher.status, "ready");
+        assert!(ready_higher.compatible);
+        assert_eq!(ready_higher.detected_major, Some(17));
+
+        let mismatch = evaluate_java_status("26.1", 25, &installs);
+        assert_eq!(mismatch.status, "mismatch");
+        assert!(!mismatch.compatible);
+        assert_eq!(mismatch.required_major, 25);
+        assert_eq!(mismatch.detected_major, Some(21));
+        assert!(mismatch.selected_path.is_none());
+
+        let missing = evaluate_java_status("1.21.4", 21, &[]);
+        assert_eq!(missing.status, "missing");
+        assert!(!missing.compatible);
+        assert_eq!(missing.detected_major, None);
+        assert!(missing.installed_majors.is_empty());
     }
 }

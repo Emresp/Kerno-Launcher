@@ -1,5 +1,7 @@
 // Backend modelleriyle (src-tauri/src/models.rs) birebir uyumlu TypeScript arayüzleri.
 
+export type TabId = "play" | "console" | "settings";
+
 export interface Config {
   username: string;
   ram_mb: number;
@@ -12,6 +14,16 @@ export interface VersionSummary {
   version_type: string;
   release_time: string;
   url: string;
+}
+
+export interface JavaVersionStatus {
+  version_id: string;
+  status: "ready" | "mismatch" | "missing";
+  compatible: boolean;
+  required_major: number;
+  detected_major: number | null;
+  installed_majors: number[];
+  selected_path: string | null;
 }
 
 export interface ProgressEvent {

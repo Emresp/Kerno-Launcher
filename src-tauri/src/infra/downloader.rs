@@ -53,7 +53,7 @@ pub fn build_http_client() -> Result<reqwest::Client, KernoError> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
-        .user_agent("Kerno-Launcher/0.1.0")
+        .user_agent(concat!("Kerno-Launcher/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|_| KernoError::NetworkUnavailable)
 }

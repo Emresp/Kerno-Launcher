@@ -1,10 +1,11 @@
-//! Frontend'e açılan Tauri IPC komutları (PLAN.md Bölüm 4 sözleşmesi).
+//! Frontend'e açılan Tauri IPC komutları (PLAN.md Bölüm 4 sözleşmesi + v0.2.0 eklemeleri).
 
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, State};
 
+use crate::core::launcher::LauncherCacheState;
 use crate::core::{config, launcher};
 use crate::infra::{java, mojang};
-use crate::models::{Config, VersionSummary};
+use crate::models::{Config, JavaVersionStatus, VersionSummary};
 
 #[tauri::command]
 pub fn load_config() -> Config {
@@ -17,8 +18,19 @@ pub fn save_config(config: Config) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn fetch_versions() -> Result<Vec<VersionSummary>, String> {
-    mojang::fetch_release_versions().await.map_err(String::from)
+pub async fn fetch_versions(
+    state: State<'_, LauncherCacheState>,
+) -> Result<Vec<VersionSummary>, String> {
+    let versions = mojang::fetch_release_versions()
+        .await
+        .map_err(String::from)?;
+    state.cache_version_urls(&versions);
+    Ok(versions)
+}
+
+#[tauri::command]
+pub fn list_installed_versions() -> Vec<String> {
+    launcher::list_installed_versions()
 }
 
 #[tauri::command]
@@ -26,6 +38,22 @@ pub async fn check_java(required_major: u32) -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(move || java::check_java_path(required_major))
         .await
         .map_err(|e| format!("Java kontrolü başarısız oldu: {e}"))
+}
+
+#[tauri::command]
+pub async fn check_java_for_version(
+    state: State<'_, LauncherCacheState>,
+    version_id: String,
+    force_refresh: Option<bool>,
+) -> Result<JavaVersionStatus, String> {
+    launcher::check_java_for_version(&state, &version_id, force_refresh.unwrap_or(false))
+        .await
+        .map_err(String::from)
+}
+
+#[tauri::command]
+pub fn open_game_dir() -> Result<(), String> {
+    launcher::open_game_dir().map_err(String::from)
 }
 
 #[tauri::command]

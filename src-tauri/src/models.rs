@@ -42,3 +42,19 @@ pub struct GameLogEvent {
 pub struct GameExitEvent {
     pub code: Option<i32>,
 }
+
+/// Seçili Minecraft sürümü için proaktif Java uygunluk durumu.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JavaVersionStatus {
+    pub version_id: String,
+    /// `"ready"` | `"mismatch"` | `"missing"`
+    pub status: String,
+    pub compatible: bool,
+    pub required_major: u32,
+    /// Uyumlu seçilen veya sistemde tespit edilen en yüksek Java ana sürümü.
+    pub detected_major: Option<u32>,
+    /// Sistemde tespit edilen benzersiz Java ana sürümleri (küçükten büyüğe).
+    pub installed_majors: Vec<u32>,
+    /// Uyumlu Java ikilisinin yolu (uyumluysa).
+    pub selected_path: Option<String>,
+}

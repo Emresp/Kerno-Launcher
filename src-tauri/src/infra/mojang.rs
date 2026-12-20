@@ -206,9 +206,53 @@ async fn fetch_manifest_entries(
     Ok(manifest.versions)
 }
 
+#[derive(Debug, Deserialize)]
+struct MinimalVersionJavaMeta {
+    #[serde(rename = "javaVersion", default)]
+    java_version: Option<JavaVersionRef>,
+}
+
 pub fn parse_version_details(raw_json: &str) -> Result<VersionDetails, KernoError> {
     serde_json::from_str::<VersionDetails>(raw_json)
         .map_err(|err| KernoError::ManifestParse(err.to_string()))
+}
+
+/// Sürüm JSON içeriğinden yalnızca `javaVersion.majorVersion` alanını hafifçe ayrıştırır.
+/// Eski sürümlerde `javaVersion` alanı yoksa varsayılan olarak 8 döner.
+pub fn parse_required_java_major(raw_json: &str) -> Result<u32, KernoError> {
+    let parsed = serde_json::from_str::<MinimalVersionJavaMeta>(raw_json)
+        .map_err(|err| KernoError::ManifestParse(err.to_string()))?;
+    Ok(parsed
+        .java_version
+        .map(|j| j.major_version)
+        .unwrap_or(8))
+}
+
+/// Yalnızca tek bir sürümün resmi Mojang JSON adresinden gereken Java ana sürümünü çeker.
+pub async fn fetch_required_java_major_from_url(
+    client: &reqwest::Client,
+    version_url: &str,
+) -> Result<u32, KernoError> {
+    validate_mojang_url(version_url)?;
+
+    let response = client.get(version_url).send().await.map_err(|err| {
+        if err.is_timeout() {
+            KernoError::NetworkTimeout
+        } else {
+            KernoError::NetworkUnavailable
+        }
+    })?;
+
+    if !response.status().is_success() {
+        return Err(KernoError::HttpStatus(response.status().as_u16()));
+    }
+
+    let raw = response
+        .text()
+        .await
+        .map_err(|err| KernoError::ManifestParse(err.to_string()))?;
+
+    parse_required_java_major(&raw)
 }
 
 pub fn parse_asset_index(raw_json: &str) -> Result<AssetIndexFile, KernoError> {
@@ -711,5 +755,16 @@ mod tests {
         assert!(safe_join_relative(base, "org/lwjgl/test.jar").is_ok());
         assert!(safe_join_relative(base, "../disari.jar").is_err());
         assert!(safe_join_relative(base, "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn parses_required_java_major_with_legacy_default() {
+        let modern = r#"{ "id": "1.21.4", "javaVersion": { "component": "java-runtime-delta", "majorVersion": 21 } }"#;
+        assert_eq!(parse_required_java_major(modern).expect("modern"), 21);
+
+        let legacy = r#"{ "id": "1.8.9" }"#;
+        assert_eq!(parse_required_java_major(legacy).expect("legacy"), 8);
+
+        assert!(parse_required_java_major("{ bozuk json").is_err());
     }
 }

@@ -2,7 +2,7 @@ import type { ProgressEvent } from "../types";
 
 interface ProgressBarProps {
   progress: ProgressEvent | null;
-  installing: boolean;
+  active: boolean;
 }
 
 const STAGE_LABELS: Record<string, string> = {
@@ -11,11 +11,11 @@ const STAGE_LABELS: Record<string, string> = {
   libraries: "Kütüphaneler indiriliyor",
   natives: "Native kütüphaneler indiriliyor",
   assets: "Oyun varlıkları (Assets) indiriliyor",
-  done: "Kurulum tamamlandı",
+  done: "Doğrulama ve kurulum tamamlandı",
 };
 
-export function ProgressBar({ progress, installing }: ProgressBarProps) {
-  if (!progress && !installing) {
+export function ProgressBar({ progress, active }: ProgressBarProps) {
+  if (!progress && !active) {
     return null;
   }
 
@@ -25,8 +25,8 @@ export function ProgressBar({ progress, installing }: ProgressBarProps) {
     total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
   const stageLabel =
     (progress && STAGE_LABELS[progress.stage]) ||
-    (installing ? "İndiriliyor..." : "Hazır");
-  const isDone = progress?.stage === "done" && !installing;
+    (active ? "İndiriliyor..." : "Hazır");
+  const isDone = progress?.stage === "done" && !active;
 
   return (
     <section

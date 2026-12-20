@@ -1,4 +1,4 @@
-// Tauri IPC invoke ve event dinleyicileri (PLAN.md Bölüm 4 sözleşmesi).
+// Tauri IPC invoke ve event dinleyicileri (PLAN.md Bölüm 4 sözleşmesi + v0.2.0 eklemeleri).
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -6,6 +6,7 @@ import type {
   Config,
   GameExitEvent,
   GameLogEvent,
+  JavaVersionStatus,
   ProgressEvent,
   VersionSummary,
 } from "../types";
@@ -22,8 +23,26 @@ export async function fetchVersions(): Promise<VersionSummary[]> {
   return invoke<VersionSummary[]>("fetch_versions");
 }
 
+export async function listInstalledVersions(): Promise<string[]> {
+  return invoke<string[]>("list_installed_versions");
+}
+
 export async function checkJava(requiredMajor: number): Promise<string | null> {
   return invoke<string | null>("check_java", { requiredMajor });
+}
+
+export async function checkJavaForVersion(
+  versionId: string,
+  forceRefresh = false
+): Promise<JavaVersionStatus> {
+  return invoke<JavaVersionStatus>("check_java_for_version", {
+    versionId,
+    forceRefresh,
+  });
+}
+
+export async function openGameDir(): Promise<void> {
+  return invoke<void>("open_game_dir");
 }
 
 export async function installVersion(versionId: string): Promise<void> {
