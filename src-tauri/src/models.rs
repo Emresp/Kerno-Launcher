@@ -29,3 +29,16 @@ pub struct ProgressEvent {
     pub total: usize,
     pub file_name: String,
 }
+
+/// `game-log` Tauri olayı için canlı oyun çıktısı (PLAN.md Bölüm 4).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameLogEvent {
+    pub level: String,
+    pub line: String,
+}
+
+/// `game-exit` Tauri olayı için çıkış kodu bildirimi (PLAN.md Bölüm 4).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameExitEvent {
+    pub code: Option<i32>,
+}

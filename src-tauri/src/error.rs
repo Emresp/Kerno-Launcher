@@ -56,6 +56,24 @@ pub enum KernoError {
 
     #[error("Şu anda devam eden başka bir sürüm kurulumu var. Lütfen bitmesini bekleyin.")]
     InstallInProgress,
+
+    #[error("Oyun zaten çalışıyor. Yeni bir oturum başlatmak için mevcut oyunu kapatın.")]
+    GameAlreadyRunning,
+
+    #[error("Bu Minecraft sürümü için Java {required} gerekiyor ancak sistemde uygun Java bulunamadı. Lütfen Adoptium/Temurin üzerinden Java {required} kurun.")]
+    JavaNotFound { required: u32 },
+
+    #[error("Bu Minecraft sürümü için en az Java {required} gerekiyor (sistemde tespit edilen: {found}). Lütfen Java {required} kurun.")]
+    IncompatibleJava { required: u32, found: String },
+
+    #[error("Güvenlik ihlali: Native arşivinde Zip Slip (yol kaçışı) tespit edildi: {0}")]
+    ZipSlipDetected(String),
+
+    #[error("Native kütüphaneleri çıkarılamadı: {0}")]
+    NativeExtract(String),
+
+    #[error("Oyun süreci başlatılamadı: {0}")]
+    ProcessSpawn(String),
 }
 
 impl From<KernoError> for String {

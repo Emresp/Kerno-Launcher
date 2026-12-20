@@ -11,7 +11,9 @@ pub fn run() {
             commands::load_config,
             commands::save_config,
             commands::fetch_versions,
+            commands::check_java,
             commands::install_version,
+            commands::launch_game,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Kerno");

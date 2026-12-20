@@ -20,3 +20,12 @@ export interface ProgressEvent {
   total: number;
   file_name: string;
 }
+
+export interface GameLogEvent {
+  level: "stdout" | "stderr";
+  line: string;
+}
+
+export interface GameExitEvent {
+  code: number | null;
+}

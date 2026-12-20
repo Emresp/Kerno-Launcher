@@ -42,11 +42,35 @@ pub struct ManifestVersionMeta {
 #[derive(Debug, Deserialize)]
 pub struct VersionDetails {
     pub id: String,
+    #[serde(rename = "mainClass", default = "default_main_class")]
+    pub main_class: String,
+    #[serde(rename = "javaVersion", default)]
+    pub java_version: Option<JavaVersionRef>,
     pub downloads: VersionDownloads,
     #[serde(rename = "assetIndex")]
     pub asset_index: AssetIndexRef,
     #[serde(default)]
     pub libraries: Vec<MojangLibrary>,
+}
+
+fn default_main_class() -> String {
+    "net.minecraft.client.main.Main".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct JavaVersionRef {
+    #[serde(rename = "majorVersion")]
+    pub major_version: u32,
+}
+
+impl VersionDetails {
+    /// Sürüm JSON'undaki `javaVersion.majorVersion` değerini döner (eski sürümlerde varsayılan 8).
+    pub fn required_java_major(&self) -> u32 {
+        self.java_version
+            .as_ref()
+            .map(|j| j.major_version)
+            .unwrap_or(8)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -445,6 +469,107 @@ pub fn build_version_download_tasks_for_platform(
     }
 
     Ok(tasks)
+}
+
+/// İşletim sistemine uygun kütüphane `.jar` yollarını + istemci `.jar` yolunu (`-cp` için) döner.
+pub fn resolve_classpath_jars(
+    game_dir: &Path,
+    details: &VersionDetails,
+) -> Result<Vec<PathBuf>, KernoError> {
+    let os_name = current_mojang_os_name();
+    let arch = current_mojang_arch();
+    let libraries_dir = game_dir.join("libraries");
+
+    let mut jars = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for lib in &details.libraries {
+        if !library_allowed_for_os(lib.rules.as_deref(), os_name, arch) {
+            continue;
+        }
+        let Some(downloads) = &lib.downloads else {
+            continue;
+        };
+        if let Some(artifact) = &downloads.artifact {
+            let rel_path = match &artifact.path {
+                Some(p) if !p.is_empty() => p.clone(),
+                _ => maven_name_to_relative_path(&lib.name)?,
+            };
+            let full_path = safe_join_relative(&libraries_dir, &rel_path)?;
+            if seen.insert(full_path.clone()) {
+                jars.push(full_path);
+            }
+        }
+    }
+
+    let client_jar = safe_join_relative(
+        game_dir,
+        &format!("versions/{}/{}.jar", details.id, details.id),
+    )?;
+    if seen.insert(client_jar.clone()) {
+        jars.push(client_jar);
+    }
+
+    Ok(jars)
+}
+
+/// Mevcut işletim sistemi için çıkarılacak native `.jar` yollarını döner (hem modern hem eski manifest formatı).
+pub fn resolve_native_jars(
+    game_dir: &Path,
+    details: &VersionDetails,
+) -> Result<Vec<PathBuf>, KernoError> {
+    let os_name = current_mojang_os_name();
+    let arch = current_mojang_arch();
+    let arch_bits = current_arch_bits();
+    let libraries_dir = game_dir.join("libraries");
+
+    let mut native_jars = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    for lib in &details.libraries {
+        if !library_allowed_for_os(lib.rules.as_deref(), os_name, arch) {
+            continue;
+        }
+        let Some(downloads) = &lib.downloads else {
+            continue;
+        };
+
+        // Modern 1.19+ sürümlerde native kütüphaneler doğrudan `artifact` içinde gelir
+        if let Some(artifact) = &downloads.artifact {
+            let rel_path = match &artifact.path {
+                Some(p) if !p.is_empty() => p.clone(),
+                _ => maven_name_to_relative_path(&lib.name)?,
+            };
+            if rel_path.contains("natives") || lib.name.contains("natives") {
+                let full_path = safe_join_relative(&libraries_dir, &rel_path)?;
+                if seen.insert(full_path.clone()) {
+                    native_jars.push(full_path);
+                }
+            }
+        }
+
+        // Eski 1.8-1.18 sürümlerde `natives` + `classifiers` altında gelir
+        if let (Some(natives_map), Some(classifiers)) = (&lib.natives, &downloads.classifiers) {
+            if let Some(raw_classifier_key) = natives_map.get(os_name) {
+                let classifier_key = raw_classifier_key.replace("${arch}", arch_bits);
+                if let Some(native_artifact) = classifiers.get(&classifier_key) {
+                    let rel_path = match &native_artifact.path {
+                        Some(p) if !p.is_empty() => p.clone(),
+                        _ => {
+                            let base_rel = maven_name_to_relative_path(&lib.name)?;
+                            base_rel.replace(".jar", &format!("-{classifier_key}.jar"))
+                        }
+                    };
+                    let full_path = safe_join_relative(&libraries_dir, &rel_path)?;
+                    if seen.insert(full_path.clone()) {
+                        native_jars.push(full_path);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(native_jars)
 }
 
 #[cfg(test)]

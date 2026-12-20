@@ -1,18 +1,28 @@
 import { useCallback, useEffect, useState } from "react";
 import { Header } from "./components/Header";
+import { LogViewer } from "./components/LogViewer";
 import { ProgressBar } from "./components/ProgressBar";
 import { VersionSelect } from "./components/VersionSelect";
 import {
   fetchVersions,
   installVersion,
+  launchGame,
   loadConfig,
   onDownloadProgress,
+  onGameExit,
+  onGameLog,
   saveConfig,
 } from "./services/tauri";
-import type { Config, ProgressEvent, VersionSummary } from "./types";
+import type {
+  Config,
+  GameLogEvent,
+  ProgressEvent,
+  VersionSummary,
+} from "./types";
 
 const USERNAME_REGEX = /^[a-zA-Z0-9_]{3,16}$/;
 const RAM_OPTIONS_MB = [1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384];
+const MAX_LOG_LINES = 2000;
 
 interface StatusNotice {
   type: "success" | "error" | "info";
@@ -25,6 +35,11 @@ export default function App() {
   const [loadingVersions, setLoadingVersions] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
   const [installing, setInstalling] = useState<boolean>(false);
+  const [launching, setLaunching] = useState<boolean>(false);
+  const [gameRunning, setGameRunning] = useState<boolean>(false);
+  const [gameHasExited, setGameHasExited] = useState<boolean>(false);
+  const [gameExitCode, setGameExitCode] = useState<number | null>(null);
+  const [logs, setLogs] = useState<GameLogEvent[]>([]);
   const [progress, setProgress] = useState<ProgressEvent | null>(null);
   const [notice, setNotice] = useState<StatusNotice | null>(null);
 
@@ -54,15 +69,51 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    let unlistenProgress: (() => void) | null = null;
+    const unlisteners: Array<() => void> = [];
 
     (async () => {
       try {
-        unlistenProgress = await onDownloadProgress((event) => {
-          if (active) {
-            setProgress(event);
-          }
-        });
+        unlisteners.push(
+          await onDownloadProgress((event) => {
+            if (active) {
+              setProgress(event);
+            }
+          })
+        );
+        unlisteners.push(
+          await onGameLog((event) => {
+            if (active) {
+              setLogs((prev) => {
+                const next = [...prev, event];
+                return next.length > MAX_LOG_LINES
+                  ? next.slice(next.length - MAX_LOG_LINES)
+                  : next;
+              });
+            }
+          })
+        );
+        unlisteners.push(
+          await onGameExit((event) => {
+            if (active) {
+              setGameRunning(false);
+              setLaunching(false);
+              setGameHasExited(true);
+              setGameExitCode(event.code);
+
+              if (event.code !== null && event.code !== 0) {
+                setNotice({
+                  type: "error",
+                  message: `Oyun hata ile kapandı (çıkış kodu: ${event.code}). Ayrıntılar için aşağıdaki konsol çıktısını inceleyin.`,
+                });
+              } else {
+                setNotice({
+                  type: "info",
+                  message: `Oyun kapatıldı (çıkış kodu: ${event.code ?? 0}).`,
+                });
+              }
+            }
+          })
+        );
       } catch {
         // Tarayıcı önizlemesinde event dinleyici yoksa sessiz geç.
       }
@@ -91,17 +142,18 @@ export default function App() {
 
     return () => {
       active = false;
-      if (unlistenProgress) {
-        unlistenProgress();
+      for (const unlisten of unlisteners) {
+        unlisten();
       }
     };
   }, [handleFetchVersions]);
 
   const usernameValid = config ? USERNAME_REGEX.test(config.username) : false;
+  const busy = installing || launching || gameRunning;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!config || installing) return;
+    if (!config || busy) return;
 
     if (!USERNAME_REGEX.test(config.username)) {
       setNotice({
@@ -134,7 +186,7 @@ export default function App() {
   };
 
   const handleInstall = async () => {
-    if (!config || !config.selected_version || installing) return;
+    if (!config || !config.selected_version || busy) return;
 
     if (!USERNAME_REGEX.test(config.username)) {
       setNotice({
@@ -172,6 +224,50 @@ export default function App() {
       });
     } finally {
       setInstalling(false);
+    }
+  };
+
+  const handleLaunch = async () => {
+    if (!config || !config.selected_version || busy) return;
+
+    if (!USERNAME_REGEX.test(config.username)) {
+      setNotice({
+        type: "error",
+        message:
+          "Geçersiz kullanıcı adı: yalnızca 3-16 karakter arası İngilizce harf, rakam veya alt çizgi (_) kullanılabilir.",
+      });
+      return;
+    }
+
+    const versionId = config.selected_version;
+    setLaunching(true);
+    setGameHasExited(false);
+    setGameExitCode(null);
+    setLogs([]);
+    setNotice({
+      type: "info",
+      message: `Minecraft ${versionId} başlatılmaya hazırlanıyor...`,
+    });
+
+    try {
+      await saveConfig(config);
+      await launchGame(versionId);
+      setGameRunning(true);
+      setNotice({
+        type: "success",
+        message: `Minecraft ${versionId} başlatıldı. Canlı çıktı aşağıdaki konsoldan izlenebilir.`,
+      });
+    } catch (err) {
+      setGameRunning(false);
+      setNotice({
+        type: "error",
+        message:
+          typeof err === "string"
+            ? err
+            : "Oyun başlatılırken beklenmeyen bir hata oluştu.",
+      });
+    } finally {
+      setLaunching(false);
     }
   };
 
@@ -214,7 +310,7 @@ export default function App() {
                   type="text"
                   value={config.username}
                   maxLength={16}
-                  disabled={installing}
+                  disabled={busy}
                   onChange={(e) =>
                     setConfig({ ...config, username: e.target.value })
                   }
@@ -249,7 +345,7 @@ export default function App() {
                 <select
                   id="ram-select"
                   value={config.ram_mb}
-                  disabled={installing}
+                  disabled={busy}
                   onChange={(e) =>
                     setConfig({ ...config, ram_mb: Number(e.target.value) })
                   }
@@ -270,7 +366,7 @@ export default function App() {
               <VersionSelect
                 versions={versions}
                 selectedVersion={config.selected_version}
-                loading={loadingVersions || installing}
+                loading={loadingVersions || busy}
                 onChange={(versionId) =>
                   setConfig({ ...config, selected_version: versionId })
                 }
@@ -289,7 +385,7 @@ export default function App() {
                   id="game-dir"
                   type="text"
                   value={config.game_dir}
-                  disabled={installing}
+                  disabled={busy}
                   onChange={(e) =>
                     setConfig({ ...config, game_dir: e.target.value })
                   }
@@ -304,11 +400,11 @@ export default function App() {
                     : "Çevrimdışı / Sürüm listesi yok"}
                 </span>
 
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="submit"
-                    disabled={saving || installing || !usernameValid}
-                    className="rounded-lg border border-zinc-700 bg-zinc-800 px-4 py-2 text-sm font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
+                    disabled={saving || busy || !usernameValid}
+                    className="rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-sm font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {saving ? "Kaydediliyor..." : "Ayarları Kaydet"}
                   </button>
@@ -317,19 +413,46 @@ export default function App() {
                     type="button"
                     onClick={handleInstall}
                     disabled={
-                      installing ||
-                      !usernameValid ||
-                      !config.selected_version
+                      busy || !usernameValid || !config.selected_version
+                    }
+                    className="rounded-lg border border-sky-700/80 bg-sky-900/60 px-3.5 py-2 text-sm font-medium text-sky-100 transition hover:bg-sky-800/70 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {installing ? "İndiriliyor..." : "Sürümü İndir / Kur"}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleLaunch}
+                    disabled={
+                      busy || !usernameValid || !config.selected_version
                     }
                     className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    {installing ? "İndiriliyor..." : "Sürümü İndir / Kur"}
+                    {launching
+                      ? "Başlatılıyor..."
+                      : gameRunning
+                        ? "Oyun Çalışıyor"
+                        : "Oyunu Başlat"}
                   </button>
                 </div>
               </div>
             </form>
 
             <ProgressBar progress={progress} installing={installing} />
+
+            <LogViewer
+              logs={logs}
+              running={gameRunning}
+              exitCode={gameExitCode}
+              hasExited={gameHasExited}
+              onClear={() => {
+                setLogs([]);
+                if (!gameRunning) {
+                  setGameHasExited(false);
+                  setGameExitCode(null);
+                }
+              }}
+            />
           </>
         ) : (
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-6 text-sm text-zinc-400">
